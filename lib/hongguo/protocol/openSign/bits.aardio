@@ -1,0 +1,80 @@
+/*
+ SPDX-License-Identifier: Apache-2.0
+ Port of openhongguo sign/{prim,proto,sm3}.go. Modified 2026-11-26.
+ Internal wire primitives: unsigned shifts, exact-integer protobuf timestamps.
+*/
+
+namespace hongguo.protocol.openSign.bits {
+    u32 = lambda(n) n >>> 0;
+    validU32 = lambda(n) type(n)=="number" && n>=0 && n<=0xFFFFFFFF && n==..math.floor(n);
+    le32 = lambda(n) ..raw.tostring({INT value=n});
+    be32 = lambda(n) ..raw.tostring({INT value=..raw.swap(n,"INT")});
+    readLE = lambda(s,offset) ..raw.convert(s,{INT value},offset).value;
+    readBE = lambda(s,offset) ..raw.swap(readLE(s,offset),"INT");
+    rol = function(v,n){ n=n&31; v=u32(v); if(!n) return v; return u32((v<<n)|(v>>>(32-n))); };
+    ror = function(v,n){ n=n&31; v=u32(v); if(!n) return v; return u32((v>>>n)|(v<<(32-n))); };
+    getIV = function(value,data){
+        for(i=1;#data){
+            if((i-1)&1) value=u32(~((value>>>7)^value^(data[i]|(value<<12))));
+            else value=u32((value>>>4)^value^(value<<6)^data[i]);
+        }
+        return value;
+    };
+    varint = function(value){
+        assert(type(value)=="number" && value>=0 && value<=9007199254740991 && value==..math.floor(value),"INVALID_PROTO_INTEGER");
+        var out=[];
+        while(value>127){ ..table.push(out,(value%128)|128); value=..math.floor(value/128); }
+        ..table.push(out,value);
+        return ..string.pack(out);
+    };
+    sint = function(tag,value){
+        assert(type(value)=="number" && ..math.abs(value)<=4503599627370495 && value==..math.floor(value),"INVALID_PROTO_INTEGER");
+        var z=value*2;
+        if(value<0) z=-value*2-1;
+        return varint(tag*8) ++ varint(z);
+    };
+    bytes = function(tag,data){
+        if(!#data) return "";
+        return varint(tag*8+2) ++ varint(#data) ++ data;
+    };
+    empty = lambda(tag) varint(tag*8+2) ++ '\0';
+    float = lambda(tag,value) varint(tag*8+5) ++ ..raw.tostring({float v=value});
+    float32 = lambda(value) ..raw.convert(..raw.tostring({float v=value}),{float v}).v;
+    xorBytes = function(a,b){
+        var out=..raw.buffer(a);
+        for(i=1;#out) out[i]=out[i]^b[(i-1)%#b+1];
+        return ..raw.tostring(out);
+    };
+    // Binary digest avoids the installed crypt.sm3 signed-hex formatting defect.
+    sm3 = function(message){
+        var h=[0x7380166f,0x4914b2b9,0x172442d7,0xda8a0600,0xa96f30bc,0x163138aa,0xe38dee4d,0xb0fb0e4e];
+        var bitLen=#message*8;
+        var data=message ++ '\x80' ++ ..string.repeat((55-#message)%64,0)
+            ++ be32(..math.floor(bitLen/4294967296)) ++ be32(bitLen%4294967296);
+        for(off=0;#data-1;64){
+            var w=[];
+            for(i=0;15) w[i+1]=readBE(data,off+i*4);
+            for(j=16;67){
+                var x=u32(w[j-15]^w[j-8]^rol(w[j-2],15));
+                w[j+1]=u32(x^rol(x,15)^rol(x,23)^rol(w[j-12],7)^w[j-5]);
+            }
+            var a,b,c,d=h[1],h[2],h[3],h[4];
+            var e,f,g,hh=h[5],h[6],h[7],h[8];
+            for(j=0;63){
+                var tj,ff,gg=0x7a879d8a,(a&b)|(a&c)|(b&c),(e&f)|(~e&g);
+                if(j<16){ tj=0x79cc4519; ff=a^b^c; gg=e^f^g; }
+                var ss1=rol(u32(rol(a,12)+e+rol(tj,j)),7);
+                var ss2=ss1^rol(a,12);
+                var tt1=u32(ff+d+ss2+(w[j+1]^w[j+5]));
+                var tt2=u32(gg+hh+ss1+w[j+1]);
+                d,c,b,a=c,rol(b,9),a,tt1;
+                hh,g,f,e=g,rol(f,19),e,u32(tt2^rol(tt2,9)^rol(tt2,17));
+            }
+            var state=[a,b,c,d,e,f,g,hh];
+            for(i=1;8) h[i]=u32(h[i]^state[i]);
+        }
+        var out=[];
+        for(_,v in h) ..table.push(out,be32(v));
+        return ..string.join(out);
+    };
+}

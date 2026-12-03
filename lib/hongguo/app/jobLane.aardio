@@ -1,0 +1,33 @@
+/*
+Single-consumer lane: one admitted job at a time, stop is the only queued message.
+*/
+
+import thread.channel;
+import hongguo.app.requestGate;
+namespace hongguo.app.jobLane {
+    start=function(input,output,factory,config,gateKey){
+        return ..thread.create(function(input,output,factory,config,key){
+            import thread.channel;
+            import hongguo.app.requestGate;
+            var gate=hongguo.app.requestGate;
+            var ok,service,err=call(factory,null,config);
+            if(!ok)err="SOURCE_UNAVAILABLE";
+            gate.note(key,err);
+            output.send({action="ready";ready=!!service;errorCode=err});
+            for(job in input.each()){
+                if(job.action==="stop")break;
+                var data;var code=gate.check(key);
+                if(!code && !service)code=err:"SOURCE_UNAVAILABLE";
+                if(!code){
+                    var ran;ran,data,code=call(service.run,service,job);
+                    if(!ran){data=null;code="SOURCE_UNAVAILABLE";}
+                    gate.note(key,code);gate.note(key,data[["errorCode"]]);
+                    code=gate.check(key):code;if(code)data=null;
+                }
+                if(input.len())break;
+                output.send({jobId=job.jobId;action=job.action;data=data;errorCode=code});
+            }
+            if(type(service[["close"]])==="function")call(service.close,service);
+        },input,output,factory,config,gateKey);
+    };
+}

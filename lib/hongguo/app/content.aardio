@@ -1,0 +1,220 @@
+/* Headless read-only application service. Synchronous: keep one instance in one worker.
+   Dependencies are lazy; a website-only call never loads an anonymous profile. */
+import hongguo.discovery.web;
+import hongguo.discovery.app;
+import hongguo.social;
+import hongguo.app.policy;
+import hongguo.app.catalogModel;
+import hongguo.app.contentModel;
+import hongguo.app.pageStore;
+namespace hongguo.app.content {
+    var p=..hongguo.app.policy,c=..hongguo.app.catalogModel,m=..hongguo.app.contentModel;
+    var sources=["web.home","web.rank","app.rank","app.recommend"];
+    create=function(options){
+        if(options===null)options={};if(type(options)!="table")return null,"INVALID_OPTIONS";
+        if(options.clients!==null && type(options.clients)!="table")return null,"INVALID_OPTIONS";
+        if(options.profileLoader!==null && type(options.profileLoader)!="function")return null,"INVALID_OPTIONS";
+        options=..table.assign({},options);
+        var store,e=..hongguo.app.pageStore.create(options.limits);if(!store)return null,e;
+        var clients=..table.assign({},options.clients),profile=options.profile,profileTried=false,profileError;
+        var closed,busy,halted=false,false,false;
+        var haltCode,directory;var calls=0;
+        var getClient=function(kind){
+            if(clients[kind])return clients[kind];
+            if(kind=="web"){clients.web=..hongguo.discovery.web.create(options.webOptions);return clients.web;}
+            if(!profile && !profileTried){
+                profileTried=true;
+                var loader=options.profileLoader:..hongguo.protocol.openCatalog.loadProfile;
+                profile,profileError=loader(options.profilePath);
+            }
+            if(!profile)return null,p.safeError(profileError,"PROFILE_NOT_READY");
+            var client,err;
+            if(kind=="app")client,err=..hongguo.discovery.app.create(profile,options.appOptions);
+            elseif(kind=="social")client,err=..hongguo.social.create(profile,options.appOptions);
+            else client,err=..hongguo.protocol.openCatalog.create(profile,options.appOptions);
+            if(client)clients[kind]=client;
+            return client,err;
+        };
+        var gate=function(){if(closed)return "SERVICE_CLOSED";if(halted)return haltCode;};
+        var request=function(kind,method,...){
+            var code=gate();if(code)return null,code;
+            var client,err=getClient(kind);
+            code=gate();if(code)return null,code;
+            if(!client){
+                err=p.safeError(err);
+                if(p.restricted(err)){halted=true;haltCode=err;}
+                return null,err;
+            }
+            calls++;
+            var ok,data;
+            ok,data,err=call(client[method],client,...);
+            if(!ok){data=null;err="INTERNAL_ERROR";}
+            if(closed)return null,"SERVICE_CLOSED";
+            if(err){err=p.safeError(err);if(p.restricted(err)){halted=true;haltCode=err;}return null,err;}
+            if(type(data)!="table")return null,"INVALID_RESPONSE";
+            return data;
+        };
+        var guarded=function(fn,...){
+            if(closed)return null,"SERVICE_CLOSED";
+            if(busy)return null,"BUSY";
+            busy=true;
+            var ok,data,err=call(fn,null,...);
+            busy=false;
+            if(!ok)return null,"INTERNAL_ERROR";
+            if(closed)return null,"SERVICE_CLOSED";
+            return data,err;
+        };
+        var initialOptions=function(source,o){
+            if(o===null)o={};if(type(o)!="table")return null,"INVALID_OPTIONS";
+            for(k,v in o)if(k!=="category" && k!=="subRank" && k!=="panel")return null,"INVALID_OPTIONS";
+            if(source!=="app.rank" && #..table.keys(o)>0)return null,"INVALID_OPTIONS";
+            if(source=="app.rank"){
+                var pairs,err,normalized=..hongguo.discovery.app.buildPairs("rank",o);
+                if(!pairs)return null,err;
+                return normalized;
+            }
+            return {};
+        };
+        var fetchList=function(source,o){
+            var raw,err;
+            if(source=="web.home")raw,err=request("web","getHome");
+            elseif(source=="web.rank")raw,err=request("web","getHotRank");
+            elseif(source=="app.rank")raw,err=request("app","getRank",o);
+            else raw,err=request("app","getRecommendations",o);
+            if(!raw)return null,err;
+            var view;view,err=m.page(raw,source);if(!view)return null,err;
+            var next;if(raw.hasMore===true && type(raw.next)=="table")next=raw.next;
+            return view,null,next;
+        };
+        var openList=function(source,o){
+            if(!..table.find(sources,source))return null,"INVALID_ACTION";
+            var code=gate();if(code)return null,code;
+            var normalized,err=initialOptions(source,o);if(!normalized)return null,err;
+            if(..string.left(source,4)=="app."){var ok;ok,err=store.canOpen();if(!ok)return null,err;}
+            var view,next;view,err,next=fetchList(source,normalized);if(!view)return null,err;
+            if(..string.left(source,4)=="app.")return store.open(source,{},view,next);
+            view.pageCount=1;view.paginationSupported=false;return view;
+        };
+        var batch=function(parts){
+            var good,bad=0,0;
+            for(_,part in parts){if(part.status=="ok")good++;else bad++;}
+            var status="ok";if(!good)status="error";elseif(bad)status="partial";
+            return {status=status;halted=halted;errorCode=haltCode};
+        };
+        // Only a trusted native host may install a projected, accepted catalog. No HTTP.
+        var bindDirectory=function(data){
+            directory=null;store.closeKind("app.comments");
+            if(data===null)return true;
+            if(!c.validId(data[["id"]]) || !..table.isArray(data.episodes) || #data.episodes>2000)return null,"INVALID_RESPONSE";
+            var ids={};for(_,ep in data.episodes){
+                var id=ep[["id"]];if(!c.validId(id) || ids[id])return null,"INVALID_RESPONSE";
+                ids[id]=true;
+            }
+            directory={id=data.id;members=ids};return true;
+        };
+        var api={
+            bindDirectory=function(data){return guarded(bindDirectory,data);};
+            openList=function(source,o){return guarded(openList,source,o);};
+            getHome=function(o){return guarded(function(){
+                if(o===null)o={};if(type(o)!="table")return null,"INVALID_OPTIONS";
+                var selected=o.sources;if(selected===null)selected=sources;
+                if(!..table.isArray(selected) || #selected<1 || #selected>4)return null,"INVALID_OPTIONS";
+                var seen={};
+                for(_,source in selected){if(!..table.find(sources,source) || seen[source])return null,"INVALID_ACTION";seen[source]=true;}
+                var normalized,err=initialOptions("app.rank",o.rank);if(!normalized)return null,err;
+                var groups=[];
+                for(_,source in selected){
+                    var data,code=openList(source,source=="app.rank" ? o.rank : null);
+                    var status="ok";if(!data)status="error";
+                    ..table.push(groups,{source=source;status=status;errorCode=code;data=data});
+                }
+                var out=batch(groups);out.groups=groups;out.items=m.combine(groups);return out;
+            });};
+            search=function(keyword){return guarded(function(){
+                var q,err=c.query(keyword);if(!q)return null,err;
+                var data;data,err=request("catalog","search",q,20,0);if(!data)return null,err;
+                return {source="app.search";items=c.projectSearch(data);hasMore=data.hasMore===true;paginationSupported=false};
+            });};
+            // A card preview is not navigation. No directory, cursor, session or watch mutation.
+            getCardSummary=function(sid){return guarded(function(){
+                if(!c.validId(sid))return null,"INVALID_SERIES_ID";
+                var raw,err=request("web","getSeries",sid);if(!raw)return null,err;
+                return m.webSummary(raw,sid);
+            });};
+            getSeries=function(sid,selection){return guarded(function(){
+                if(!c.validId(sid))return null,"INVALID_SERIES_ID";
+                if(selection===null)selection={catalog=true;web=true;engagement=true};
+                if(type(selection)!="table")return null,"INVALID_OPTIONS";
+                var names=[],valid={catalog=true;web=true;engagement=true};
+                for(k,v in selection)if(!valid[k] || type(v)!="boolean")return null,"INVALID_OPTIONS";
+                for(_,k in ["catalog","web","engagement"])if(selection[k])..table.push(names,k);
+                if(!#names)return null,"INVALID_OPTIONS";
+                if(directory[["id"]]!==sid || selection.catalog)bindDirectory(null);
+                var parts=[];
+                for(_,name in names){
+                    var raw,err,data;
+                    if(name=="catalog"){
+                        raw,err=request("catalog","getSeries",sid);
+                        if(raw){
+                            data=c.projectSeries(raw);
+                            if(!data || data.id!==sid){data=null;err="SERIES_MISMATCH";}
+                            else {var bound;bound,err=bindDirectory(data);if(!bound)data=null;}
+                        }
+                    }
+                    elseif(name=="web"){raw,err=request("web","getSeries",sid);if(raw)data,err=m.webSeries(raw,sid);}
+                    else {raw,err=request("social","getSeriesStats",sid);if(raw)data,err=m.engagement(raw,sid);}
+                    var status="ok";if(!data)status="error";
+                    ..table.push(parts,{name=name;status=status;errorCode=err;data=data});
+                }
+                var out=batch(parts);out.id=sid;out.parts=parts;return out;
+            });};
+            openComments=function(sid,vid,count){return guarded(function(){
+                if(!c.validId(sid))return null,"INVALID_SERIES_ID";
+                if(!c.validId(vid))return null,"INVALID_EPISODE_ID";
+                if(count===null)count=20;
+                if(type(count)!="number" || count<1 || count>50 || count!=..math.floor(count))return null,"INVALID_COUNT";
+                if(directory[["id"]]!==sid)return null,"DIRECTORY_REQUIRED";
+                if(!directory.members[vid])return null,"EPISODE_NOT_FOUND";
+                var code=gate();if(code)return null,code;
+                var ok,err=store.canOpen();if(!ok)return null,err;
+                var raw;raw,err=request("social","getComments",sid,vid,{count=count});if(!raw)return null,err;
+                var view;view,err=m.comments(raw,sid,vid);if(!view)return null,err;
+                var next;if(raw.hasMore===true && type(raw.nextCursor)=="string" && #raw.nextCursor)next={cursor=raw.nextCursor};
+                return store.open("app.comments",{seriesId=sid;episodeId=vid;count=count},view,next);
+            });};
+            nextPage=function(id){return guarded(function(){
+                if(type(id)!="string")return null,"LIST_NOT_FOUND";
+                var job,err=store.request(id);if(!job)return null,err;
+                var view,next;
+                if(job.kind=="app.comments"){
+                    var ctx=job.context,raw;
+                    raw,err=request("social","getComments",ctx.seriesId,ctx.episodeId,{cursor=job.cursor.cursor;count=ctx.count});
+                    if(raw){view,err=m.comments(raw,ctx.seriesId,ctx.episodeId);if(raw.hasMore===true && type(raw.nextCursor)=="string" && #raw.nextCursor)next={cursor=raw.nextCursor};}
+                }
+                else view,err,next=fetchList(job.kind,job.cursor);
+                if(!view){if(closed)return null,"SERVICE_CLOSED";store.fail(id,err);return null,err;}
+                return store.commit(id,view,next);
+            });};
+            getList=function(id){if(closed)return null,"SERVICE_CLOSED";if(type(id)!="string")return null,"LIST_NOT_FOUND";return store.get(id);};
+            closeList=function(id){if(type(id)!="string")return false;return store.close(id);};
+            getState=function(){return {closed=closed;busy=busy;halted=halted;errorCode=haltCode;listCount=store.size();clientCalls=calls};};
+            close=function(){closed=true;directory=null;store.clear();clients={};profile=null;return true;};
+        };
+        return api;
+    };
+}
+/*****intellisense()
+hongguo.app.content.create(options) = 无GUI只读业务服务；单worker持有。clients/profileLoader可注入；构造不联网
+hongguo.app.content.create() = !hg_content.
+!hg_content.getHome(options) = 默认官网首页/榜单与App榜单/推荐并列；逐源结果+partial；sources可显式选择
+!hg_content.openList(source,options) = source为web.home/web.rank/app.rank/app.recommend；App初始参数不接受游标
+!hg_content.nextPage(listId) = 本机保存游标、冻结筛选/评论归属；一次请求，不自动翻页
+!hg_content.getList(listId) = 累积去重快照，不联网，不含服务端游标
+!hg_content.closeList(listId) = 释放列表；达到上限不会静默挤掉旧列表
+!hg_content.search(keyword) = 首20条，无自动翻页
+!hg_content.getSeries(seriesId,selection) = selection: catalog/web/engagement布尔项，默认三项；统计与短评分开
+!hg_content.getCardSummary(seriesId) = 单剧官网整剧统计；不切换目录、不改分集评论游标，不含短评正文
+!hg_content.openComments(seriesId,episodeId,count) = 先成功读目录校验归属；不对任意VID盲取评论
+!hg_content.getState() = 固定错误码/限制状态/资源数，不含身份
+!hg_content.close() = 清理本机会话；迟到结果不得重新发布；不登录/注销
+end intellisense*****/

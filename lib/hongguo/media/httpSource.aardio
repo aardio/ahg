@@ -1,0 +1,138 @@
+import inet.httpRange;
+import inet.url;
+import hongguo.lease;
+
+namespace hongguo.media.httpSource {
+
+    var validSize = function(size){
+        return type(size)=="number" && size>=0 && size<=9007199254740991 && size%1==0;
+    };
+
+    var isLoopbackHost = function(host){
+        host = ..string.lower(host : "");
+        return host === "127.0.0.1" || host === "localhost";
+    };
+
+    var allowedUrl = function(url,allowHttp){
+        if(type(url)!="string" || !#url || ..string.find(url,"[\r\n]")) return null;
+        var info = ..inet.url.split(url);
+        if(type(info)!="table" || info.user !== null || info.password !== null || info.location !== null) return null;
+        if(info.scheme === "https") return true;
+        if(allowHttp && info.scheme === "http" && isLoopbackHost(info.host)) return true;
+        return null;
+    };
+
+    var validateHeaders = function(headers){
+        if(headers === null) return {};
+        if(type(headers)!="table") return null,"Invalid source headers";
+        var result = {};
+        for(name,value in headers){
+            if(type(name)!="string" || type(value)!="string" || ..string.find(name,"[\r\n]") || ..string.find(value,"[\r\n]")) return null,"Invalid source header";
+            var lower = ..string.lower(name);
+            // These fields are owned by the adapter. Sensitive credentials are
+            // deliberately not accepted on a signed media URL.
+            if(lower === "range" || lower === "if-match" || lower === "accept-encoding"
+                || lower === "host" || lower === "content-length" || lower === "user-agent"
+                || lower === "referer" || lower === "cookie" || lower === "authorization"
+                || lower === "proxy-authorization") return null,"Protected source header";
+            result[name] = value;
+        }
+        return result;
+    };
+
+    var validateSpec = function(spec){
+        if(type(spec)!="table") return null,"Invalid HTTP source spec";
+        var url = spec[["url"]];
+        var allowHttp = spec[["allowHttp"]] ? true : false;
+        if(!allowedUrl(url,allowHttp)) return null,"Expected HTTPS media URL";
+
+        var size = spec[["size"]];
+        if(!validSize(size)) return null,"Invalid source length";
+        var etag = spec[["etag"]];
+        if(etag !== null && (type(etag)!="string" || !..string.match(etag,`^"[!#-~]*"$`))) return null,"Expected a strong ETag";
+        var expiresAt = spec[["expiresAt"]];
+        if(etag === null && expiresAt === null) return null,"Expected ETag or signed expiry";
+        if(expiresAt !== null){
+            var leaseOk,leaseErr = ..hongguo.lease.check(expiresAt);
+            if(!leaseOk) return null,leaseErr;
+        }
+
+        var headers,headersErr = validateHeaders(spec[["headers"]]);
+        if(!headers) return null,headersErr;
+        var userAgent = spec[["userAgent"]];
+        if(userAgent !== null && (type(userAgent)!="string" || !#userAgent || ..string.find(userAgent,"[\r\n]"))) return null,"Invalid source User-Agent";
+        var referer = spec[["referer"]];
+        if(referer !== null && (type(referer)!="string" || ..string.find(referer,"[\r\n]"))) return null,"Invalid source referer";
+
+        var maxRedirects = spec[["maxRedirects"]];
+        if(maxRedirects === null) maxRedirects = 3;
+        if(type(maxRedirects)!="number" || maxRedirects%1!=0 || maxRedirects<0 || maxRedirects>5) return null,"Invalid redirect limit";
+        var connectTimeout = spec[["connectTimeout"]];
+        if(connectTimeout === null) connectTimeout = 5000;
+        var requestTimeout = spec[["requestTimeout"]];
+        if(requestTimeout === null) requestTimeout = 5000;
+        var receiveTimeout = spec[["receiveTimeout"]];
+        if(receiveTimeout === null) receiveTimeout = 15000;
+        if(type(connectTimeout)!="number" || type(requestTimeout)!="number" || type(receiveTimeout)!="number"
+            || connectTimeout<=0 || requestTimeout<=0 || receiveTimeout<=0) return null,"Invalid source timeout";
+
+        var proxy = spec[["proxy"]];
+        if(proxy === null) proxy = allowHttp ? false : "IE";
+        if(proxy !== false && type(proxy)!="string") return null,"Invalid source proxy";
+
+        return {
+            url=url;
+            size=size;
+            etag=etag;
+            expiresAt=expiresAt;
+            allowHttp=allowHttp;
+            headers=headers;
+            userAgent=userAgent;
+            referer=referer;
+            maxRedirects=maxRedirects;
+            connectTimeout=connectTimeout;
+            requestTimeout=requestTimeout;
+            receiveTimeout=receiveTimeout;
+            proxy=proxy
+        };
+    };
+
+    // Project policy stays here: HTTPS / loopback-only HTTP, ETag-or-lease,
+    // restricted headers and legacy identity. Transport is public and generic.
+    openSpec = function(spec,isCancelled){
+        var normalized,err = validateSpec(spec);
+        if(!normalized) return null,err;
+        normalized.allowCrossOriginRedirects=true;
+        normalized.isCancelled=isCancelled;
+        var allowHttp=normalized.allowHttp;
+        normalized.validateUrl=function(url){
+            if(!allowedUrl(url,allowHttp)) return null,"Insecure or invalid media redirect";
+            return true;
+        };
+        var source,err=..inet.httpRange.openSource(normalized);
+        if(!source){
+            if(err==="SOURCE_EXPIRED") err="LINK_EXPIRED";
+            return null,err;
+        }
+        var read=source.read;
+        source.representationId=normalized.url ++ '\n' ++ (normalized.etag : "signed") ++ '\n' ++ tostring(normalized.expiresAt : "");
+        source.read=function(pos,n){
+            var bytes,err=read(pos,n);
+            if(err==="SOURCE_EXPIRED") err="LINK_EXPIRED";
+            return bytes,err;
+        };
+        return source;
+    };
+
+    // Backward-compatible loopback entry point used by the existing media
+    // kernel tests. New providers should pass a complete spec to openSpec.
+    open = function(url,size,etag){
+        return openSpec({url=url;size=size;etag=etag;allowHttp=true;proxy=false;maxRedirects=0});
+    };
+}
+
+/**intellisense()
+hongguo.media.httpSource = HTTPS signed-URL byte-range PlaybackSource adapter.\n
+hongguo.media.httpSource.openSpec(.(spec) = Open a validated HTTPS source. spec requires url and size, and requires either a strong etag or expiresAt; it supports bounded HTTPS redirects, request headers, proxy, timeouts and signed-link expiry.\n
+hongguo.media.httpSource.open(.(url,size,etag) = Backward-compatible loopback-only source used by local media tests.\n
+end intellisense**/

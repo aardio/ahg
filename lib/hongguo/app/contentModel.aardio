@@ -1,0 +1,123 @@
+/* Display/business projections, not provider cursors or raw protocol records. */
+import hongguo.discovery.model;
+namespace hongguo.app.contentModel {
+    var m=..hongguo.discovery.model;
+    var text=function(v,max=8000){if(type(v)!="string")return "";return ..string.left(v,max,true);};
+    card=function(v,source){
+        if(!m.id(v[["id"]]) || type(v.id)!="string" || !#text(v[["title"]],256))return null;
+        var out={id=v.id;title=text(v.title,256);description=text(v.description);source=source;
+            cover=m.image(v.cover);coverJpeg=m.image(v.coverJpeg);episodeCount=m.count(v.episodeCount);
+            rank=m.count(v.rank);disablePlay=v.disablePlay===true;tags=m.tags(v.tags);statusTags=m.tags(v.statusTags)};
+        for(_,k in ["heatText","scoreText","favoriteText","likeText"])out[k]=text(v[k],256);
+        return out;
+    };
+    var cards=function(rows,source){
+        var out=[],seen={};
+        for(_,v in rows){var c=card(v,source);if(c && !seen[c.id]){seen[c.id]=true;..table.push(out,c);}}
+        return out;
+    };
+    var function selectors(rows,depth){
+        var out=[];if(depth>4)return out;
+        for(_,v in rows){
+            var panels=[];
+            for(_,row in v[["panels"]]){
+                var opts=[];
+                for(_,o in row[["options"]])..table.push(opts,{id=text(o.id,2000);label=text(o.label,256);selected=o.selected===true});
+                ..table.push(panels,{name=text(row.name,256);options=opts});
+            }
+            ..table.push(out,{id=text(v.id,2000);label=text(v.label,256);description=text(v.description,1000);
+                selected=v.selected===true;children=selectors(v.children,depth+1);panels=panels});
+        }
+        return out;
+    }
+    page=function(v,source){
+        if(type(v)!="table" || !..table.isArray(v[["items"]]))return null,"INVALID_RESPONSE";
+        var out={source=source;items=cards(v.items,source);hasMore=false};
+        if(source=="web.home"){
+            out.banners=cards(v.banners,source);out.sections=[];
+            for(_,s in v[["sections"]])..table.push(out.sections,{id=text(s.id,256);name=text(s.name,256);items=cards(s.items,source)});
+        }
+        if(source=="app.rank"){
+            out.selectors=selectors(v.selectors,0);
+            out.selection={category=text(v[["selection"]][["category"]],2000);subRank=text(v[["selection"]][["subRank"]],2000);panel=text(v[["selection"]][["panel"]],2000)};
+        }
+        return out;
+    };
+    comments=function(v,sid,vid){
+        if(v[["seriesId"]]!==sid)return null,"SERIES_MISMATCH";
+        if(v[["episodeId"]]!==vid)return null,"EPISODE_MISMATCH";
+        if(!..table.isArray(v[["items"]]))return null,"INVALID_RESPONSE";
+        var out={seriesId=sid;episodeId=vid;scope="episode";source="app.comments";total=m.count(v.total);items=[]};
+        for(_,c in v.items){
+            var id=m.id(c[["id"]]);if(!id || type(c[["text"]])!="string")continue;
+            ..table.push(out.items,{id=id;text=text(c.text,16000);author=text(c.author,256);avatar=m.image(c.avatar);
+                created=m.count(c.created);likes=m.count(c.likes);replies=m.count(c.replies);source="app.comment"});
+        }
+        return out;
+    };
+    var webSocial=function(v){
+        var social={scope="series";countAccuracy="website-display"};
+        for(_,k in ["favorites","likes","ratingCount","reviewCount"])social[k]=m.count(v[["social"]][[k]]);
+        var rawRating=v[["social"]][["rating"]];
+        if(type(rawRating)=="string" || type(rawRating)=="number"){
+            var rating=tonumber(rawRating);if(rating!==null && rating>=0 && rating<=10)social.rating=rating;
+        }
+        return social;
+    };
+    webSummary=function(v,sid){
+        if(!m.id(sid) || v[["id"]]!==sid || !#text(v[["title"]],256))return null,"SERIES_MISMATCH";
+        return {id=sid;source="web.series";observedAt=..time.stamp();heatText=text(v.heatText,96);social=webSocial(v)};
+    };
+    webSeries=function(v,sid){
+        var out=card(v,"web.series");if(!out || out.id!==sid)return null,"SERIES_MISMATCH";
+        out.social=webSocial(v);
+        out.reviews=[];out.reviewsPaginationSupported=false;
+        for(_,r in v[["reviews"]])..table.push(out.reviews,{text=text(r.text,16000);author=text(r.author,256);avatar=m.image(r.avatar);
+            rating=m.count(r.rating);likes=m.count(r.likes);created=m.count(r.created);source="web.series.review"});
+        return out;
+    };
+    // A single website display record: omit URLs, cursors, avatars and episode comments.
+    detailNotes=function(v,sid){
+        if(v[["id"]]!==sid || v[["source"]]!=="web.series")return null,"SERIES_MISMATCH";
+        var out,code=webSummary(v,sid);if(!out)return null,code;
+        out.description=text(v.description,4000);out.reviews=[];
+        for(_,r in v.reviews){
+            var body=text(r[["text"]],1200);if(!#..string.trim(body))continue;
+            ..table.push(out.reviews,{author=text(r.author,80);text=body});if(#out.reviews>=3)break;
+        }
+        return out;
+    };
+    engagement=function(v,sid){
+        if(v[["id"]]!==sid || !..table.isArray(v[["episodes"]]))return null,"SERIES_MISMATCH";
+        var out={id=sid;title=text(v.title,256);source="app.engagement";
+            series={scope="series";favorites=m.count(v[["series"]][["favorites"]]);likesAvailable=false;likesUnavailableReason="UNVERIFIED_SERIES_DIGG_CNT"};episodes=[]};
+        for(_,e in v.episodes){
+            if(e[["seriesId"]]!==sid || !m.id(e[["id"]]))return null,"SERIES_MISMATCH";
+            ..table.push(out.episodes,{id=e.id;seriesId=sid;scope="episode";likes=m.count(e.likes);comments=m.count(e.comments);disablePlay=e.disablePlay===true});
+        }
+        return out;
+    };
+    combine=function(groups){
+        var items=[],byId={};
+        for(_,g in groups){
+            if(g.status!=="ok")continue;
+            for(_,v in g.data.items){
+                var item=byId[v.id];
+                if(!item){
+                    item={id=v.id;title=v.title;description=v.description;cover=v.cover;coverJpeg=v.coverJpeg;episodeCount=v.episodeCount;sources=[];tags=[]};
+                    byId[v.id]=item;..table.push(items,item);
+                }
+                for(_,k in ["description","cover","coverJpeg"])if(!#item[k] && #v[k])item[k]=v[k];
+                if(item.episodeCount===null)item.episodeCount=v.episodeCount;
+                if(!..table.find(item.sources,g.source))..table.push(item.sources,g.source);
+                for(_,tag in v.tags)if(!..table.find(item.tags,tag))..table.push(item.tags,tag);
+                // Rank, availability and engagement belong to source observations, not this index.
+            }
+        }
+        return items;
+    };
+}
+/*****intellisense()
+hongguo.app.contentModel.combine(groups) = 跨来源按字符串ID关联；只补空展示字段，不混合名次、权限或统计口径
+hongguo.app.contentModel.page(data,source) = 业务公开白名单；不包含服务端游标/session
+end intellisense*****/

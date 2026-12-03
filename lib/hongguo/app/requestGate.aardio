@@ -1,0 +1,23 @@
+/*
+One process-local admission latch per main window. Missing = closed, not open.
+*/
+
+import crypt.random;
+import hongguo.app.policy;
+namespace hongguo.app.requestGate {
+    create=function(){
+        var bytes=..crypt.random(16);if(!bytes)return null;
+        var key="hongguo.admission."++..string.hex(bytes);
+        ..thread.set(key,"open");return key;
+    };
+    check=function(key){
+        var value=..thread.get(key);if(value==="open")return null;
+        return value:"CONTROLLER_CLOSED";
+    };
+    note=function(key,code){
+        if(..hongguo.app.policy.restricted(code))..thread.call(function(key,code){
+            if(global[key]==="open")global[key]=code;
+        },,key,code);
+    };
+    close=function(key){..thread.set(key,null);};
+}

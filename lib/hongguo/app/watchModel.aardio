@@ -1,0 +1,255 @@
+/* Pure in-memory watch history/resume contract. No GUI, network, filesystem or media URL. */
+import hongguo.app.catalogModel;
+namespace hongguo.app.watchModel {
+    var validId=..hongguo.app.catalogModel.validId;
+    var text=function(v,max){if(type(v)!="string")return "";return ..string.left(v,max,true);};
+    var finite=function(v){return type(v)=="number" && v>=0 && v<=9007199254740991;};
+    var validLimit=function(v){return finite(v) && v>=1 && v==..math.floor(v);};
+
+    create=function(options){
+        if(options===null)options={};
+        if(type(options)!="table")return null,"INVALID_OPTIONS";
+        var maxSeries=options.maxSeries;if(maxSeries===null)maxSeries=100;
+        var maxEntries=options.maxEntries;if(maxEntries===null)maxEntries=500;
+        var resumeBackoff=options.resumeBackoff;if(resumeBackoff===null)resumeBackoff=3;
+        if(!validLimit(maxSeries)||maxSeries>10000)return null,"INVALID_OPTIONS";
+        if(!validLimit(maxEntries)||maxEntries>100000)return null,"INVALID_OPTIONS";
+        if(!finite(resumeBackoff)||resumeBackoff>60)return null,"INVALID_OPTIONS";
+        var clock=options.clock;
+        if(clock!==null&&type(clock)!="function")return null,"INVALID_OPTIONS";
+
+        var closed=false,serial=0,seriesMap={},history={},seriesCount=0,historyCount=0;
+        var now=function(){
+            if(clock){var ok,v=call(clock,null);if(ok&&finite(v))return v;}
+            return ..time.stamp();
+        };
+        var gate=function(){if(closed)return "STORE_CLOSED";};
+        var copyEpisode=function(e){return {id=e.id;number=e.number;title=e.title;duration=e.duration;playable=e.playable};};
+        var copyDirectory=function(s){
+            var out={id=s.id;title=s.title;description=s.description;episodeCount=s.episodeCount;episodes=[]};
+            for(_,e in s.episodes)..table.push(out.episodes,copyEpisode(e));
+            return out;
+        };
+        var copyEntry=function(e){
+            return {seriesId=e.seriesId;episodeId=e.episodeId;episodeNumber=e.episodeNumber;episodeTitle=e.episodeTitle;
+                seriesTitle=e.seriesTitle;position=e.position;duration=e.duration;completed=e.completed;updatedAt=e.updatedAt};
+        };
+        var copyStoredEntry=function(e){
+            var out=copyEntry(e);out.seq=e.seq;return out;
+        };
+        var normalizeSeries=function(input){
+            if(type(input)!="table"||!validId(input[["id"]]))return null,"INVALID_SERIES_ID";
+            if(!..table.isArray(input[["episodes"]]) || ..table.len(input.episodes)>2000)return null,"INVALID_DIRECTORY";
+            var out={id=input.id;title=text(input.title,256);description=text(input.description,8000);
+                episodeCount=input.episodeCount;episodes=[]},seen={};
+            if(out.episodeCount===null)out.episodeCount=..table.len(input.episodes);
+            if(!finite(out.episodeCount)||out.episodeCount>2000||out.episodeCount%1!=0)return null,"INVALID_DIRECTORY";
+            for(_,e in ..table.eachIndex(input.episodes)){
+                if(type(e)!="table"||!validId(e[["id"]]))return null,"INVALID_EPISODE_ID";
+                if(e[["seriesId"]]!==null&&e.seriesId!==out.id)return null,"SERIES_MISMATCH";
+                var number=e.number;
+                if(!validLimit(number)||number>2000)return null,"INVALID_EPISODE_NUMBER";
+                if(seen[e.id])return null,"DUPLICATE_EPISODE";
+                seen[e.id]=true;
+                var duration=e.duration;if(duration===null)duration=0;
+                if(!finite(duration))return null,"INVALID_DURATION";
+                ..table.push(out.episodes,{id=e.id;number=number;title=text(e.title,256);duration=duration;playable=e.playable===true});
+            }
+            out.episodeCount=..math.max(out.episodeCount,#out.episodes);
+            return out;
+        };
+        var findEpisode=function(s,id){
+            if(!s||!validId(id))return null;
+            for(_,e in s.episodes)if(e.id===id)return e;
+        };
+        var listHistory=function(filterSeries){
+            var rows=[];
+            for(_,e in history)if(filterSeries===null||e.seriesId===filterSeries){
+                var row=copyEntry(e);row.seq=e.seq;..table.push(rows,row);
+            }
+            ..table.sort(rows,lambda(next) owner.seq>next.seq);
+            for(_,row in rows)row.seq=null;
+            return rows;
+        };
+        var recordFn;
+        var api={
+            registerSeries=function(input){
+                var code=gate();if(code)return null,code;
+                var s,err=normalizeSeries(input);if(!s)return null,err;
+                if(!seriesMap[s.id]){if(seriesCount>=maxSeries)return null,"RESOURCE_LIMIT";seriesCount++;}
+                seriesMap[s.id]=s;
+                // Refresh display metadata, never delete history or treat an old
+                // playable flag as authority. Removed episodes remain history-only.
+                for(_,entry in history)if(entry.seriesId===s.id){
+                    entry.seriesTitle=s.title;
+                    var current=findEpisode(s,entry.episodeId);
+                    if(current){entry.episodeNumber=current.number;entry.episodeTitle=current.title;}
+                }
+                return copyDirectory(s);
+            };
+            getDirectory=function(seriesId){
+                var code=gate();if(code)return null,code;
+                if(!validId(seriesId))return null,"INVALID_SERIES_ID";
+                var s=seriesMap[seriesId];if(!s)return null,"SERIES_NOT_REGISTERED";
+                return copyDirectory(s);
+            };
+            record=function(seriesId,episodeId,position,duration,ended){
+                var code=gate();if(code)return null,code;
+                var s=seriesMap[seriesId];if(!s)return null,"SERIES_NOT_REGISTERED";
+                var ep=findEpisode(s,episodeId);if(!ep)return null,"EPISODE_NOT_FOUND";
+                if(!ep.playable)return null,"EPISODE_UNAVAILABLE";
+                if(!finite(position))return null,"INVALID_POSITION";
+                if(!finite(duration)||!duration)return null,"INVALID_DURATION";
+                if(ended===null)ended=false;
+                if(type(ended)!="boolean")return null,"INVALID_OPTIONS";
+                position=..math.min(position,duration);
+                var key=seriesId++":"++episodeId,old=history[key];
+                if(!old&&historyCount>=maxEntries)return null,"RESOURCE_LIMIT";
+                if(!old)historyCount++;
+                serial++;
+                history[key]={seriesId=seriesId;episodeId=episodeId;episodeNumber=ep.number;episodeTitle=ep.title;
+                    seriesTitle=s.title;position=ended?duration:position;duration=duration;completed=ended;updatedAt=now();seq=serial};
+                return copyEntry(history[key]);
+            };
+            markEnded=function(seriesId,episodeId,duration){
+                if(duration===null){
+                    var s=seriesMap[seriesId],ep=findEpisode(s,episodeId);duration=ep?ep.duration:0;
+                }
+                return recordFn(seriesId,episodeId,duration,duration,true);
+            };
+            getEntry=function(seriesId,episodeId){
+                var code=gate();if(code)return null,code;
+                if(!validId(seriesId))return null,"INVALID_SERIES_ID";
+                if(!validId(episodeId))return null,"INVALID_EPISODE_ID";
+                var e=history[seriesId++":"++episodeId];if(!e)return null,"NOT_WATCHED";
+                return copyEntry(e);
+            };
+            getResume=function(seriesId,episodeId){
+                var code=gate();if(code)return null,code;
+                var s=seriesMap[seriesId];if(!s)return null,"SERIES_NOT_REGISTERED";
+                var e;
+                if(episodeId!==null){
+                    var ep=findEpisode(s,episodeId);if(!ep)return null,"EPISODE_NOT_FOUND";
+                    if(!ep.playable)return null,"EPISODE_UNAVAILABLE";
+                    e=history[seriesId++":"++episodeId];
+                    if(!e)return {kind="start";seriesId=seriesId;episodeId=episodeId;episodeNumber=ep.number;position=0;completed=false};
+                }
+                else{
+                    var rows=listHistory(seriesId);e=rows[1];
+                    if(!e)return {kind="none";seriesId=seriesId};
+                    var current=findEpisode(s,e.episodeId);
+                    if(!current)return null,"EPISODE_NOT_FOUND";
+                    if(!current.playable)return null,"EPISODE_UNAVAILABLE";
+                }
+                var resume=..math.max(0,e.position-resumeBackoff),resumePosition=resume;
+                if(e.completed)resumePosition=0;
+                return {kind=e.completed?"completed":(resume>0?"resume":"start");seriesId=e.seriesId;episodeId=e.episodeId;
+                    episodeNumber=e.episodeNumber;position=resumePosition;lastPosition=e.position;duration=e.duration;completed=e.completed;updatedAt=e.updatedAt};
+            };
+            getHistory=function(seriesId,limit){
+                var code=gate();if(code)return null,code;
+                if(seriesId!==null&&!validId(seriesId))return null,"INVALID_SERIES_ID";
+                if(limit===null)limit=maxEntries;
+                if(!validLimit(limit))return null,"INVALID_LIMIT";
+                var rows=listHistory(seriesId),out=[];for(i=1; i<=..math.min(limit,#rows); i++)..table.push(out,rows[i]);
+                return out;
+            };
+            forget=function(seriesId,episodeId){
+                var code=gate();if(code)return false,code;
+                if(!validId(seriesId))return false,"INVALID_SERIES_ID";
+                if(!validId(episodeId))return false,"INVALID_EPISODE_ID";
+                var key=seriesId++":"++episodeId;if(!history[key])return false,"NOT_WATCHED";
+                history[key]=null;historyCount--;return true;
+            };
+            clear=function(seriesId){
+                var code=gate();if(code)return false,code;
+                if(seriesId===null){history={};historyCount=0;return true;}
+                if(!validId(seriesId))return false,"INVALID_SERIES_ID";
+                for(key,e in history)if(e.seriesId===seriesId){history[key]=null;historyCount--;}
+                return true;
+            };
+            unregisterSeries=function(seriesId){
+                var code=gate();if(code)return null,code;
+                if(!validId(seriesId))return null,"INVALID_SERIES_ID";
+                if(!seriesMap[seriesId])return null,"SERIES_NOT_REGISTERED";
+                for(key,e in history)if(e.seriesId===seriesId){history[key]=null;historyCount--;}
+                seriesMap[seriesId]=null;seriesCount--;
+                return true;
+            };
+            getState=function(){
+                var code=gate();if(code)return null,code;
+                return {closed=closed;seriesCount=seriesCount;historyCount=historyCount;maxSeries=maxSeries;maxEntries=maxEntries};
+            };
+            snapshot=function(){
+                var code=gate();if(code)return null,code;
+                var out={version=1;series=[];history=[]};
+                for(_,s in seriesMap)..table.push(out.series,copyDirectory(s));
+                for(_,e in history)..table.push(out.history,copyStoredEntry(e));
+                ..table.sort(out.series,lambda(next) owner.id<next.id);
+                ..table.sort(out.history,lambda(next) owner.seq<next.seq);
+                return out;
+            };
+            restore=function(input){
+                var code=gate();if(code)return null,code;
+                if(type(input)!="table" || input.version!==1
+                    || !..table.isArray(input[["series"]]) || !..table.isArray(input[["history"]]))
+                    return null,"INVALID_STATE";
+                if(..table.len(input.series)>maxSeries || ..table.len(input.history)>maxEntries)return null,"RESOURCE_LIMIT";
+                var nextSeries={},nextHistory={},nextSeriesCount=0,nextHistoryCount=0,nextSerial=0,usedSeq={};
+                for(_,rawSeries in ..table.eachIndex(input.series)){
+                    var s,err=normalizeSeries(rawSeries);
+                    if(!s)return null,err;
+                    if(nextSeries[s.id])return null,"DUPLICATE_SERIES";
+                    if(nextSeriesCount>=maxSeries)return null,"RESOURCE_LIMIT";
+                    nextSeries[s.id]=s;nextSeriesCount++;
+                }
+                for(_,rawEntry in ..table.eachIndex(input.history)){
+                    if(type(rawEntry)!="table" || !validId(rawEntry.seriesId) || !validId(rawEntry.episodeId))
+                        return null,"INVALID_ENTRY";
+                    var s=nextSeries[rawEntry.seriesId];if(!s)return null,"SERIES_NOT_REGISTERED";
+                    var ep=findEpisode(s,rawEntry.episodeId);
+                    // History may outlive availability or a refreshed directory.
+                    // It is a local record, never a playback permission.
+                    var number=rawEntry.episodeNumber;
+                    if(!validLimit(number)||number>2000)return null,"INVALID_ENTRY";
+                    var position=rawEntry.position,duration=rawEntry.duration;
+                    if(!finite(position)||!finite(duration)||!duration||position>duration)return null,"INVALID_ENTRY";
+                    if(type(rawEntry.completed)!="boolean" || (rawEntry.completed&&position!==duration))return null,"INVALID_ENTRY";
+                    var updatedAt=rawEntry.updatedAt,seq=rawEntry.seq;
+                    if(!finite(updatedAt)||!validLimit(seq)||usedSeq[seq])return null,"INVALID_ENTRY";
+                    usedSeq[seq]=true;
+                    var key=rawEntry.seriesId++":"++rawEntry.episodeId;
+                    if(nextHistory[key])return null,"DUPLICATE_ENTRY";
+                    if(nextHistoryCount>=maxEntries)return null,"RESOURCE_LIMIT";
+                    nextHistory[key]={seriesId=rawEntry.seriesId;episodeId=rawEntry.episodeId;
+                        episodeNumber=ep ? ep.number : number;episodeTitle=ep ? ep.title : text(rawEntry.episodeTitle,256);seriesTitle=s.title;position=position;
+                        duration=duration;completed=rawEntry.completed;updatedAt=updatedAt;seq=seq};
+                    nextHistoryCount++;nextSerial=..math.max(nextSerial,seq);
+                }
+                seriesMap,history,seriesCount,historyCount,serial=nextSeries,nextHistory,nextSeriesCount,nextHistoryCount,nextSerial;
+                return {seriesCount=seriesCount;historyCount=historyCount};
+            };
+            close=function(){closed=true;seriesMap={};history={};seriesCount=0;historyCount=0;return true;};
+        };
+        recordFn=api.record;
+        return api;
+    };
+}
+/*****intellisense()
+hongguo.app.watchModel.create(options) = 无界面内存观看状态合同；不联网、不持久化、不保存媒体 URL
+hongguo.app.watchModel.create() = !hg_watch.
+!hg_watch.registerSeries(series) = 注册白名单目录；只保存 ID、集号、标题、时长和可播状态
+!hg_watch.getDirectory(seriesId) = 返回脱离内部引用的目录快照
+!hg_watch.record(seriesId,episodeId,position,duration,ended) = 记录进度；ended=true 才标记完成，越界位置会裁剪
+!hg_watch.markEnded(seriesId,episodeId,duration) = 标记自然结束，不负责选择下一集
+!hg_watch.getEntry(seriesId,episodeId) = 获取原始观看记录
+!hg_watch.getResume(seriesId,episodeId) = 返回 none/start/resume/completed；未完成位置默认回退3秒
+!hg_watch.getHistory(seriesId,limit) = 按最近更新时间返回安全历史快照
+!hg_watch.forget(seriesId,episodeId) = 删除单集记录
+!hg_watch.clear(seriesId) = 清除指定剧或全部记录
+!hg_watch.unregisterSeries(seriesId) = 显式删除整剧目录及其历史、释放容量；普通clear只删除历史
+!hg_watch.getState() = 资源计数，不含身份和媒体信息
+!hg_watch.snapshot() = 导出 version=1 的安全纯值快照；不含媒体 URL、key、Cookie 或服务端游标
+!hg_watch.restore(snapshot) = 原子校验并恢复安全快照；失败时保留原状态
+!hg_watch.close() = 释放内存状态
+end intellisense*****/

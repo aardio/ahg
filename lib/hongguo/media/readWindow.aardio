@@ -1,0 +1,41 @@
+/* Bounded, per-reader HTTP read-ahead. Prefix bytes belong to the same source. */
+namespace hongguo.media.readWindow {
+    wrap=function(source,prefix,ahead=0){
+        var read=source.read,size=source.size;
+        var head=#prefix,window,windowAt,previousEnd,previousFetch=0;
+        return {size=size;representationId=source.representationId;read=function(pos,n){
+            if(type(pos)!="number" || type(n)!="number" || pos<0 || n<0 || n>16*1024*1024
+                || pos%1!=0 || n%1!=0 || pos>size-n)return null,"Invalid source range";
+            if(!n)return "";
+            var at=pos,finish=pos+n,pieces;
+            // Leave startup/seek latency alone; ramp up only after consecutive reads.
+            var sequential=previousEnd===pos;
+            if(!sequential)previousFetch=0;
+            while(at<finish){
+                var bytes,offset;
+                if(at<head){bytes=prefix;offset=0;}
+                elseif(window && at>=windowAt && at<windowAt+#window){bytes=window;offset=windowAt;}
+                else{
+                    offset=at;
+                    var count=finish-at;
+                    if(sequential && ahead>0){
+                        var ramp=..math.min(ahead,..math.max(128*1024,2*previousFetch));
+                        count=..math.min(size-at,..math.max(count,ramp));
+                    }
+                    var err;bytes,err=read(at,count);
+                    if(!bytes || #bytes!==count)return null,err : "Short source read";
+                    if(ahead>0){window=bytes;windowAt=at;previousFetch=count;}
+                }
+                var start=at-offset,count=..math.min(finish-at,#bytes-start);
+                var part=bytes;
+                if(start || count!==#bytes)part=..raw.slice(bytes,start+1,start+count);
+                at+=count;
+                if(!pieces && at===finish){previousEnd=finish;return part;}
+                if(!pieces)pieces=[];
+                ..table.push(pieces,part);
+            }
+            previousEnd=finish;
+            return ..raw.join(pieces);
+        }};
+    };
+}

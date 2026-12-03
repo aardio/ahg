@@ -1,0 +1,57 @@
+/*
+SPDX-License-Identifier: Apache-2.0
+openhongguo protocol/request.go + PR25 sign/playback.go baseline, 2026-11-26.
+Explicit legacy endpoint, NOT an automatic fallback. Existing identity only.
+*/
+
+import hongguo.protocol.openPlayback;
+import hongguo.protocol.openSign.legacyPlayback;
+namespace hongguo.protocol.openLegacyPlayback {
+    var catalog=..hongguo.protocol.openCatalog;
+    buildBody=function(id){
+        if(type(id)!="string"||!..string.match(id,"^[1-9][0-9]{3,24}$"))return null,"INVALID_EPISODE_ID";
+        return `{"biz_param":{"need_all_video_definition":true,"video_id_type":0,"video_platform":3},"video_id":`++..JSON.stringify(id)++"}";
+    };
+    buildRequest=function(signer,profile,id,nowMillis,entropy){
+        var pairs,e=catalog.devicePairs(profile);if(!pairs)return null,e;
+        var body;body,e=buildBody(id);if(!body)return null,e;
+        if(nowMillis===null)nowMillis=..time.stamp();
+        var signed;signed,e=signer.sign(pairs,nowMillis,profile.device_id_str,body,entropy);
+        if(!signed)return null,e;
+        var random=..crypt.random(4);if(!random)return null,"RANDOM_FAILED";
+        var h=signed.headers;
+        h["User-Agent"]=..hongguo.protocol.openRegistration.userAgent(profile.device);
+        h["x-ss-dp"]="8662";h.lc="101";h["Accept-Encoding"]="identity";
+        h["x-reading-request"]=tostring(nowMillis)++"-"++(..hongguo.protocol.openSign.bits.readLE(random,0)&0x7fffffff);
+        h.Cookie="passport_csrf_token=; passport_csrf_token_default=; store-region="++(profile.store_region:"")
+            ++"; store-region-src="++(profile.store_region_src:"")++"; install_id="++profile.install_id_str++"; ttreq="++profile.ttreq;
+        return {url="https://api5-normal-sinfonlinea.fqnovel.com/novel/player/video_model/v1/?"++signed.query;
+            method="POST";headers=h;body=body};
+    };
+    create=function(profile,options){
+        var ok,err=catalog.validateGuest(profile);if(!ok)return null,err;
+        profile=..table.clone(profile);if(options===null)options={};
+        var signer=options.signer;
+        if(!signer){signer,err=..hongguo.protocol.openSign.legacyPlayback.create();if(!signer)return null,err;}
+        var transport=options.transport:catalog.sendRequest,clock=options.clock:..time.stamp,requests=0;
+        return {
+            fetchEpisode=function(id){
+                var req,e=buildRequest(signer,profile,id,clock());if(!req)return null,e,{networkRequests=0};
+                requests++;
+                var response;response,e=transport(req);if(!response)return null,e:"NETWORK_ERROR",{networkRequests=1};
+                var info={networkRequests=1;httpStatus=response.status;responseBytes=#response.body;
+                    contentLength=response.contentLength;contentType=response.contentType;
+                    contentEncoding=response.contentEncoding;readComplete=response.readComplete};
+                var data,code;data,e,code=catalog.decodeResponse(response.status,response.body);info.serviceCode=code;
+                if(!data)return null,e,info;
+                data,e=..hongguo.protocol.openPlayback.validateResponse(data,id);
+                return data,e,info;
+            };
+            getStats=function(){return {requests=requests;automaticRetries=0;registrationRequests=0;legacyRequests=requests};}
+        };
+    };
+}
+/**intellisense()
+hongguo.protocol.openLegacyPlayback.create(.(profile,options) = Single-request PR25 legacy playback client. fetchEpisode returns HOST-ONLY model/error/public diagnostics. No fallback or profile writes.\n
+hongguo.protocol.openLegacyPlayback.buildRequest(.(signer,profile,id,nowMillis,entropy) = Exact legacy POST. Host-only.\n
+end intellisense**/

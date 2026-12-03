@@ -1,0 +1,171 @@
+/* Single native actor owns identity, read clients and optional local watch state.
+   Optional first-run setup happens before read clients; no retries or fallback. */
+import hongguo.app.policy;
+import hongguo.app.catalogModel;
+namespace hongguo.app.nativeWorker {
+    create=function(config){
+        if(config===null)config={};if(type(config)!="table")return null,"INVALID_OPTIONS";
+        var contentEnabled=config[["enableContent"]]===true;
+        var watchEnabled=config[["enableWatch"]]===true;
+        var contentOnly=config[["contentOnly"]]===true;
+        if(contentOnly&&!contentEnabled&&!watchEnabled)return null,"INVALID_OPTIONS";
+        import hongguo.playback.openProvider;
+        import hongguo.protocol.openPlayback;
+        import hongguo.app.content;
+        var p=..hongguo.app.policy;
+        var profile=config[["profile"]],err;
+        // Local history and website content must not depend on an App identity.
+        if(!contentOnly){
+            if(profile===null && config.profileSetup){
+                import hongguo.app.deviceProfile;
+                profile,err=..hongguo.app.deviceProfile.ensure(config.profileSetup);
+            }
+            elseif(profile===null)profile,err=..hongguo.protocol.openCatalog.loadProfile(config[["profilePath"]]);
+            if(!profile)return null,err;
+        }
+        var catalog,client,provider,transportError;
+        if(!contentOnly){
+            catalog,err=..hongguo.protocol.openCatalog.create(profile);if(!catalog)return null,err;
+            client,err=..hongguo.protocol.openPlayback.create(profile);if(!client)return null,err;
+            provider,err=..hongguo.playback.openProvider.create(profile,{client={fetchEpisode=function(id){
+                var raw,e=client.fetchEpisode(id);transportError=e;return raw,e;
+            }}});
+            if(!provider)return null,err;
+        }
+        var content;
+        if(contentEnabled){
+            var options={profile=profile;profilePath=config[["profilePath"]];limits=config[["contentLimits"]];
+                webOptions=config[["contentWebOptions"]];appOptions=config[["contentAppOptions"]]};
+            var factory=config[["contentFactory"]];
+            if(factory!==null){
+                if(type(factory)!="function")return null,"INVALID_OPTIONS";
+                var ran;ran,content,err=call(factory,null,options);
+                if(!ran)return null,"CONTENT_SERVICE_UNAVAILABLE";
+            }
+            else content,err=..hongguo.app.content.create(options);
+            if(!content)return null,err;
+        }
+        var watch,session,lastWatchError;
+        if(watchEnabled){
+            import hongguo.app.watchStore;
+            import hongguo.app.watchSession;
+            var options=config[["watchOptions"]];
+            if(options===null)options={};
+            if(type(options)!="table"){if(content)content.close();return null,"INVALID_OPTIONS";}
+            options=..table.assign({},options);
+            if(config[["watchPath"]]!==null)options.path=config.watchPath;
+            watch,err=..hongguo.app.watchStore.create(options);
+            if(watch)session,err=..hongguo.app.watchSession.create(watch,config[["watchSessionOptions"]]);
+            if(!session){
+                if(watch)watch.close();watch=null;
+                lastWatchError=err:"WATCH_SERVICE_UNAVAILABLE";
+                // A corrupt/locked optional history store does not take down
+                // independent read content or playback. Never reset its file.
+                if(config[["watchRequired"]]===true || (contentOnly&&!content)){
+                    if(content)content.close();return null,lastWatchError;
+                }
+            }
+        }
+        var syncDirectory=function(series){
+            if(!watch)return;
+            var result,code=watch.registerSeries(series);
+            lastWatchError=code;
+            if(!result&&!code)lastWatchError="INVALID_DIRECTORY";
+            // Recording failures are separate from a successful catalog read.
+        };
+        var network={search=true;series=true;play=true;contentHome=true;contentSearch=true;contentOpenList=true;
+            contentNextPage=true;contentGetSeries=true;contentCardSummary=true;contentOpenComments=true};
+        var handlers={
+            contentHome=function(j){if(!content)return null,"CONTENT_SERVICE_UNAVAILABLE";return content.getHome(j.options);};
+            contentSearch=function(j){if(!content)return null,"CONTENT_SERVICE_UNAVAILABLE";return content.search(j.keyword);};
+            contentOpenList=function(j){if(!content)return null,"CONTENT_SERVICE_UNAVAILABLE";return content.openList(j.source,j.options);};
+            contentNextPage=function(j){if(!content)return null,"CONTENT_SERVICE_UNAVAILABLE";return content.nextPage(j.listId);};
+            contentGetList=function(j){if(!content)return null,"CONTENT_SERVICE_UNAVAILABLE";return content.getList(j.listId);};
+            contentCloseList=function(j){if(!content)return null,"CONTENT_SERVICE_UNAVAILABLE";return content.closeList(j.listId);};
+            contentGetSeries=function(j){
+                if(!content)return null,"CONTENT_SERVICE_UNAVAILABLE";
+                var result,code=content.getSeries(j.seriesId,j.selection);
+                if(result)for(_,part in result.parts)if(part.name==="catalog"&&part.status==="ok"&&part.data[["id"]]===j.seriesId)syncDirectory(part.data);
+                return result,code;
+            };
+            contentBindDirectory=function(j){if(!content)return null,"CONTENT_SERVICE_UNAVAILABLE";return content.bindDirectory(j.series);};
+            contentCardSummary=function(j){if(!content)return null,"CONTENT_SERVICE_UNAVAILABLE";return content.getCardSummary(j.seriesId);};
+            contentOpenComments=function(j){if(!content)return null,"CONTENT_SERVICE_UNAVAILABLE";return content.openComments(j.seriesId,j.episodeId,j.count);};
+            contentState=function(){if(!content)return null,"CONTENT_SERVICE_UNAVAILABLE";return content.getState();};
+            search=function(j){if(!catalog)return null,"CATALOG_SERVICE_UNAVAILABLE";return catalog.search(j.keyword,20,0);};
+            series=function(j){
+                if(!catalog)return null,"CATALOG_SERVICE_UNAVAILABLE";
+                var result,code=catalog.getSeries(j.id);
+                if(result)syncDirectory(..hongguo.app.catalogModel.projectSeries(result));
+                return result,code;
+            };
+            play=function(j){
+                if(!provider)return null,"PLAYBACK_SERVICE_UNAVAILABLE";
+                transportError=null;var prepared,code=provider.prepare(j.id);
+                if(!prepared)return null,transportError:code;
+                return prepared;
+            };
+        };
+        if(watch){
+            handlers.watchRegisterSeries=function(j){return watch.registerSeries(j.series);};
+            handlers.watchRecord=function(j){return watch.record(j.seriesId,j.episodeId,j.position,j.duration,j.ended);};
+            handlers.watchMarkEnded=function(j){return watch.markEnded(j.seriesId,j.episodeId,j.duration);};
+            handlers.watchGetResume=function(j){return watch.getResume(j.seriesId,j.episodeId);};
+            handlers.watchGetHistory=function(j){return watch.getHistory(j.seriesId,j.limit);};
+            handlers.watchGetEntry=function(j){return watch.getEntry(j.seriesId,j.episodeId);};
+            handlers.watchForget=function(j){var r,e=watch.forget(j.seriesId,j.episodeId);if(r)session.cancel();return r,e;};
+            handlers.watchClear=function(j){var r,e=watch.clear(j.seriesId);if(r)session.cancel();return r,e;};
+            handlers.watchUnregisterSeries=function(j){var r,e=watch.unregisterSeries(j.seriesId);if(r)session.cancel();return r,e;};
+            handlers.watchState=function(){var s=watch.getState();if(s)s.syncError=lastWatchError;return s;};
+            handlers.watchSave=function(){return watch.save();};
+            handlers.watchCleanup=function(){return watch.cleanup();};
+            handlers.watchBegin=function(j){return session.begin(j.seriesId,j.episodeId);};
+            handlers.watchEvent=function(j){return session.observe(j.watchId,j.event);};
+            handlers.watchCheckpoint=function(){return session.checkpoint();};
+            handlers.watchCancel=function(){return session.cancel();};
+            handlers.watchSessionState=function(){return session.getState();};
+        }
+        var closed=false,busy=false,cleaned=false,haltCode;
+        var publicState=function(){return {closed=closed;busy=busy;halted=haltCode!==null;errorCode=haltCode;
+            hasContent=!!content;hasWatch=!!watch;watchError=lastWatchError};};
+        return {
+            run=function(job){
+                if(closed)return null,"SERVICE_CLOSED";
+                if(type(job)!="table"||type(job.action)!="string")return null,"INVALID_JOB";
+                if(job.action==="workerState")return publicState();
+                if(busy)return null,"BUSY";
+                var action=job.action,fn=handlers[job.action];
+                if(!fn){
+                    if(!watch && ..string.left(action,5)==="watch")return null,lastWatchError:"WATCH_SERVICE_UNAVAILABLE";
+                    return null,"INVALID_ACTION";
+                }
+                if(network[action]&&haltCode)return null,haltCode;
+                busy=true;var ran,result,code=call(fn,null,job);busy=false;
+                if(!ran){result=null;code="INTERNAL_ERROR";}
+                if(network[action]){
+                    if(p.restricted(code))haltCode=code;
+                    if(type(result)=="table"&&p.restricted(result.errorCode))haltCode=result.errorCode;
+                }
+                if(closed)return null,"SERVICE_CLOSED";
+                return result,code;
+            };
+            close=function(){
+                if(cleaned)return true;
+                closed=true;
+                var sessionOk,sessionError=true,null;
+                if(session)sessionOk,sessionError=session.close();
+                if(content)content.close();
+                if(watch){var ok,code=watch.close();if(!ok)return null,code;}
+                if(!sessionOk)return null,sessionError;
+                cleaned=true;
+                return true;
+            };
+        };
+    };
+}
+/*****intellisense()
+hongguo.app.nativeWorker.create(config) = 私有串行native业务；enableContent/enableWatch可选；contentOnly跳过媒体客户端
+hongguo.app.nativeWorker.create() = !hg_native_worker.
+!hg_native_worker.run(job) = 只接受宿主白名单job；content*、watch*、search/series/play及workerState。不向网页整体导出
+!hg_native_worker.close() = 保存最后已观察观看进度并释放资源；无自动联网/重试
+end intellisense*****/

@@ -1,0 +1,162 @@
+/*
+Native-only owner of one local store. Neither paths, installation key nor account IDs cross the bridge.
+*/
+
+import crypt;
+import crypt.random;
+import crypt.protectData;
+import fsys.atomicFile;
+import fsys.file;
+import hongguo.app.watchScope;
+import hongguo.app.watchStore;
+import hongguo.app.watchSession;
+namespace hongguo.app.watchHost {
+    var installationKey=function(root){
+        if(!..io.createDir(root))return;
+        var path=..io.joinpath(root,"watch-install.key");
+        if(!..io.exists(path)){
+            var fresh=..crypt.random(32);if(#fresh!==32)return;
+            var sealed=..crypt.protectData.encrypt(fresh,"Hongguo local watch",false,1);if(!sealed)return;
+            // If another window wins the first-run race, read its file. Never rotate a damaged key.
+            var r=..fsys.atomicFile.write(path,sealed,{flush=true;replaceExisting=false});
+            if(r.pending)r.pending.close();
+        }
+        var f=..fsys.file(path,"r",1);if(!f)return;
+        var n=f.size(),blob;if(n && n<=8192)blob=f.read(n);f.close();if(!blob)return;
+        var k=..crypt.protectData.decrypt(blob,false,1);if(#k===32)return k;
+    };
+    // A missing preference preserves P6 behaviour. An unreadable one never enables writes.
+    var readRecording=function(path){
+        var attr=::Kernel32.GetFileAttributesW(path);
+        if(attr===-1){
+            var code=::Kernel32.GetLastError();
+            if(code===2 || code===3)return "1";
+            return;
+        }
+        if(attr & 0x410)return; // directory or reparse point
+        var f=..fsys.file(path,"r",7,,0x80);if(!f)return;
+        var value=f.read(27);f.close();
+        if(#value===26 && ..string.match(value,"^[01]\-[0-9A-Fa-f]{24}$"))return value;
+    };
+    create=function(account,options){
+        if(!options)options={};var root=options.root : ..io.appData("aar-hongguo");
+        var router=..hongguo.app.watchScope.create(root),key,keyLoaded=false;
+        var preferencePath=..io.joinpath(root,"watch-recording.mode"),preference;
+        var lease,ownerEpoch,store,session,active,errorCode,ownerKind;
+        var historyRef,historyTitles;
+        var closed=false;var revision=0;
+        var retire=function(){
+            historyRef,historyTitles=null,null;
+            active=null;if(session){session.cancel();session.close();session=null;}
+            if(store){store.close();store=null;}
+        };
+        var applyPreference=function(value){
+            if(value===preference)return;
+            preference=value;router.selectScope(null);retire();
+            lease,ownerKind,errorCode=null,null,null;revision++;
+        };
+        var recordingEnabled=lambda() preference!==null && preference[1]==='1'#;
+        var sync=function(){
+            if(closed || !router)return;
+            applyPreference(readRecording(preferencePath));
+            if(!recordingEnabled())return;
+            if(!keyLoaded){keyLoaded=true;key=installationKey(root);}
+            var scope,err,epoch=account.getLocalHistoryScope(key);
+            if(ownerEpoch!==epoch){router.selectScope(null);ownerEpoch=epoch;}
+            var next=router.selectScope(scope);
+            if(next!==lease){
+                retire();lease=next;revision++;errorCode=null;
+                ownerKind=lease?(scope==="guest"?"guest":"account"):null;
+                if(lease){store,errorCode=..hongguo.app.watchStore.create({path=router.pathFor(lease)});
+                    if(store)session=..hongguo.app.watchSession.create(store);}
+            }
+            if(store)return lease;
+        };
+        var valid=function(ticket){var current=sync();return !!current && ticket===current;};
+        var stop=function(){
+            if(!active)return;
+            if(valid(active.lease) && active){
+                var result,err=session.observe(active.watchId,{sequence=active.seq+1;kind="close"});
+                if(result[["saved"]] || err)revision++;if(err)errorCode=err;
+            }
+            active=null;
+        };
+        return {
+            lease=sync;valid=valid;
+            // Native speculation only: null means history is off or unavailable.
+            hasWatched=function(sid,eid){
+                if(!sync())return;
+                var row,code=store.getEntry(sid,eid);
+                if(row)return true;
+                if(code==="NOT_WATCHED")return false;
+            };
+            begin=function(ticket,dir,eid){
+                stop();if(!valid(ticket))return;
+                var registered,err=store.registerSeries(dir);
+                if(!registered){errorCode=err;revision++;return;}
+                var started;started,err=session.begin(dir.id,eid);if(!started){errorCode=err;revision++;return;}
+                session.observe(started.watchId,{sequence=1;kind="ready"});
+                active={lease=ticket;watchId=started.watchId;seq=1};
+                return true;
+            };
+            sample=function(ticket,pos,duration,kind){
+                if(!valid(ticket)||!active||active.lease!==ticket || active.ended)return;
+                if(type(pos)!="number" || pos<=0 || type(duration)!="number" || duration<=0)return;
+                active.seq++;
+                var r,err=session.observe(active.watchId,{sequence=active.seq;kind=kind;position=pos;duration=duration});
+                if(r[["saved"]]){revision++;errorCode=null;}
+                elseif(err && err!==errorCode){errorCode=err;revision++;}
+                if(kind==="eof" && r)active.ended=true;
+            };
+            stop=stop;
+            poll=function(since){
+                sync();if(since===revision)return {revision=revision;unchanged=true};
+                var rows=[],titles={};
+                if(store)for(_,r in (store.getHistory())){
+                    var title=r.seriesTitle;if(!#title)title="未命名剧集";
+                    if(!titles[r.seriesId])titles[r.seriesId]=title;
+                    ..table.push(rows,{seriesId=r.seriesId;episodeId=r.episodeId;title=title;
+                        number=r.episodeNumber;position=r.position;duration=r.duration;completed=r.completed});
+                }
+                historyRef,historyTitles=store?lease:null,titles;
+                return {revision=revision;ref=historyRef;ownerKind=ownerKind;available=!!store;problem=!!errorCode;
+                    recordingEnabled=recordingEnabled();settingsProblem=preference===null;items=rows};
+            };
+            // The published local rows are a detail source, not a playback directory.
+            // Recheck the scope even before the browser receives its next poll.
+            visibleTitle=function(ref,sid){
+                if(!historyRef || ref!==historyRef)return;
+                var title=historyTitles[[sid]];
+                if(title && valid(ref))return title;
+            };
+            setRecording=function(enabled){
+                if(type(enabled)!=="boolean")return {errorCode="INVALID_HISTORY_SETTING"};
+                if(closed || !router)return {errorCode="HISTORY_SETTING_NOT_SAVED"};
+                applyPreference(readRecording(preferencePath));
+                if(preference && recordingEnabled()===enabled)return {saved=true};
+                var nonce=..crypt.random(12);
+                if(#nonce!==12 || !..io.createDir(root))return {errorCode="HISTORY_SETTING_NOT_SAVED"};
+                // A new value fences old tickets even when another window misses an off/on pair.
+                var value=(enabled?"1-":"0-")++..string.hex(nonce);
+                var saved=..fsys.atomicFile.write(preferencePath,value);
+                if(saved.pending)saved.pending.close();
+                if(!saved.committed)return {errorCode="HISTORY_SETTING_NOT_SAVED"};
+                applyPreference(value);return {saved=true};
+            };
+            resolve=function(ref,sid,eid){
+                if(!valid(ref))return null,"SUPERSEDED";
+                if(!store.getEntry(sid,eid))return null,"SUPERSEDED";
+                var r=store.getResume(sid,eid);if(!r)return null,"EPISODE_UNAVAILABLE";
+                return {lease=lease;sid=sid;eid=eid;start=r.position};
+            };
+            clear=function(ref,seen){
+                if(!valid(ref) || seen!==revision)return {errorCode="SUPERSEDED"};
+                var ok=store.reset();if(!ok)return {errorCode="HISTORY_NOT_SAVED"};
+                // Do not resurrect the cleared sample on close or on the next native tick.
+                session.cancel();active=null;historyRef,historyTitles=null,null;
+                router.selectScope(null);errorCode=null;revision++;return {cleared=true};
+            };
+            destroy=function(){if(closed)return;stop();closed=true;retire();};
+        };
+    };
+}

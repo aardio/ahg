@@ -1,0 +1,55 @@
+/*
+ SPDX-License-Identifier: Apache-2.0
+ Port of openhongguo internal/drm/spade.go (2026-11-26).
+ Host-only decoding of the selected model's material; no acquisition/network.
+ Stricter than upstream: bounded Base64 and exactly one AES-128 content key.
+*/
+
+import crypt;
+namespace hongguo.protocol.openSpade {
+    var hexDigit=function(c){
+        if(c>=48&&c<=57)return c-48;
+        if(c>=65&&c<=70)return c-55;
+        if(c>=97&&c<=102)return c-87;
+        return -1;
+    };
+    derive=function(value){
+        if(type(value)!="string"||#value>65536)return null,"INVALID_CONTENT_MATERIAL";
+        value=..string.trim(value);
+        if(!#value||#value%4||!..string.match(value,"^[A-Za-z0-9+/]+={0,2}$"))return null,"INVALID_CONTENT_MATERIAL";
+        var raw=..crypt.decodeBin(value,,1);
+        if(!raw||#raw<4)return null,"INVALID_CONTENT_MATERIAL";
+        var marker=raw[1]^raw[2]^raw[3],prefix=marker-0x30;
+        var len=#raw-marker+0x2f,tail=#raw-prefix;
+        if(prefix<1||prefix>#raw||len<2||1+len>#raw||tail<2)return null,"INVALID_CONTENT_MATERIAL";
+        var tag=[];
+        for(i=1;prefix) ..table.push(tag,raw[tail-1]^raw[tail]^raw[tail+i]);
+        tag=..string.pack(tag);
+        var v2=..string.startsWith(tag,"app_v2")||..string.startsWith(tag,"web_v2");
+        var buf=..raw.buffer(..string.slice(raw,2,1+len));
+        if(v2){for(i=1;len-1;2)buf[i],buf[i+1]=buf[i+1],buf[i];}
+        var prev,cur=0x55,0xfa;
+        for(i=1;len){
+            var n=i-1,count=0;
+            while(n){n=n&(n-1);count++;}
+            var term=-(0x15+count),b=buf[i],out;
+            if((i-1)%2==0){out=(cur^b)+term;cur=b;}
+            else out=(prev^b)+term;
+            if(v2)out-=prev;
+            if((i-1)%2)prev=b;
+            buf[i]=out&255;
+        }
+        var versionLen=hexDigit(buf[1]),keyEnd=len-versionLen;
+        if(versionLen<1||versionLen>=len||keyEnd-1!=32)return null,"INVALID_CONTENT_MATERIAL";
+        var hex=..string.slice(buf,2,keyEnd),version=..string.slice(buf,keyEnd+1);
+        if(!..string.match(hex,"^[0-9A-Fa-f]{32}$"))return null,"INVALID_CONTENT_MATERIAL";
+        return {hex=..string.lower(hex);version=version};
+    };
+    contentKey=function(context){
+        var key,e=derive(context[["wrappedKey"]]);if(!key)return null,e;
+        return ..string.unhex(key.hex);
+    };
+}
+/**intellisense()
+hongguo.protocol.openSpade.contentKey(.(context) = videoModelMapper getContentKey callback, HOST ONLY. Returns 16 binary key bytes or a fixed error. Never export to UI.\n
+end intellisense**/

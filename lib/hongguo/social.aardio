@@ -1,0 +1,106 @@
+/* Read-only engagement and exact-episode comments. Never writes likes/comments. */
+import hongguo.protocol.openReadClient;
+import hongguo.discovery.model;
+namespace hongguo.social {
+    var m=..hongguo.discovery.model;
+    var validId=lambda(v) type(v)=="string" && m.id(v);
+    parseSeriesStats=function(root,sid){
+        var v=root[["data"]][[sid]][["video_data"]];
+        if(type(v)!="table" || !..table.isArray(v[["video_list"]]))return null,"INVALID_RESPONSE";
+        if((m.id(v.series_id_str):m.id(v.series_id))!==sid)return null,"SERIES_MISMATCH";
+        if((m.count(v[["pay_info"]][["pay_type"]]):0)!=0)return null,"PAYMENT_REQUIRED";
+        if((m.count(v[["age_gate_info"]][["age_gate"]]):0)!=0)return null,"ACCESS_RESTRICTED";
+        var episodes=[],seen={};
+        for(_,r in v.video_list){
+            var vid=m.id(r[["vid"]]);
+            if(!vid || seen[vid])return null,"INVALID_RESPONSE";
+            if(r[["series_id"]]!==null && m.id(r.series_id)!==sid)return null,"SERIES_MISMATCH";
+            seen[vid]=true;
+            ..table.push(episodes,{id=vid;seriesId=sid;scope="episode";likes=m.count(r[["digged_count"]]);
+                comments=m.count(r[["comment_count"]]);cover=m.image(r[["episode_cover"]]);
+                disablePlay=m.flag(r[["disable_play"]])});
+        }
+        return {id=sid;title=m.text(v.series_title);source="app.engagement";
+            // digg_cnt was 0 in a real popular series with >1M website likes.
+            // Its semantics are unverified; never present it as an actual series total.
+            series={scope="series";favorites=m.count(v[["followed_cnt"]]);
+                likesAvailable=false;likesUnavailableReason="UNVERIFIED_SERIES_DIGG_CNT";
+                sourceFields={favorites="followed_cnt"}};
+            episodes=episodes};
+    };
+    parseComments=function(root,sid,vid,inputCursor){
+        var d=root[["data"]],info=root[["data"]][["common_list_info"]];
+        if(type(info)!="table" || !..table.isArray(d[["data_list"]]))return null,"INVALID_RESPONSE";
+        var items=[],seen={};
+        for(_,r in d.data_list){
+            var c=r[["comment"]],common=r[["comment"]][["common"]];
+            if(type(common)!="table")common=c[["Common"]];
+            var id=m.id(c[["comment_id"]]),text=common[["content"]][["text"]];
+            if(!id || type(text)!="string" || !#text || seen[id])continue;
+            var group=m.id(common[["group_id"]]);
+            if(group && group!==vid)return null,"EPISODE_MISMATCH";
+            seen[id]=true;
+            var base=common[["user_info"]][["base_info"]];
+            ..table.push(items,{id=id;text=text;author=m.text(base[["user_name"]]);
+                avatar=m.image(m.text(base[["expand_user_avatar"]],base[["user_avatar"]]));
+                created=m.count(common[["create_timestamp"]]);likes=m.count(c[["stat"]][["digg_count"]]);
+                replies=m.count(c[["stat"]][["reply_count"]]);source="app.comment"});
+        }
+        var cursor=m.text(info[["cursor"]]),serverHasMore=m.flag(info[["has_more"]]);
+        var hasMore=serverHasMore && #cursor>0 && cursor!==inputCursor;
+        return {seriesId=sid;episodeId=vid;scope="episode";source="app.comments";items=items;
+            total=m.count(info[["total"]]);serverHasMore=serverHasMore;hasMore=!!hasMore;
+            nextCursor=cursor};
+    };
+    create=function(profile,options){
+        var client,e=..hongguo.protocol.openReadClient.create(profile,options);if(!client)return null,e;
+        var getStats=function(sid){
+            if(!validId(sid))return null,"INVALID_SERIES_ID",{networkRequests=0};
+            var body=..JSON.stringify({dr_scene="preload";series_id=sid;
+                biz_param={detail_page_version=0;disable_digg_stat=false;disable_video_relate_book=false;
+                    need_all_video_definition=false;need_mp4_align=false;source=7;use_os_player=false;use_server_dns=false}});
+            var root,err,diag=client.request("engagement",[],body);
+            if(!root)return null,err,diag;
+            var result;result,err=parseSeriesStats(root,sid);return result,err,diag;
+        };
+        return {
+            getSeriesStats=getStats;
+            getEpisodeStats=function(sid,vid){
+                if(!validId(vid))return null,"INVALID_EPISODE_ID",{networkRequests=0};
+                var result,err,diag=getStats(sid);
+                if(!result)return null,err,diag;
+                for(_,v in result.episodes)if(v.id===vid)return {seriesId=sid;episodeId=vid;source=result.source;series=result.series;episode=v},null,diag;
+                return null,"EPISODE_NOT_FOUND",diag;
+            };
+            getComments=function(sid,vid,options){
+                if(!validId(sid))return null,"INVALID_SERIES_ID",{networkRequests=0};
+                if(!validId(vid))return null,"INVALID_EPISODE_ID",{networkRequests=0};
+                if(options===null)options={};
+                if(type(options)!="table")return null,"INVALID_OPTIONS",{networkRequests=0};
+                var cursor=options.cursor,count=options.count;
+                if(cursor===null)cursor="0";
+                if(type(cursor)!="string" || !#cursor || #cursor>4000)return null,"INVALID_CURSOR",{networkRequests=0};
+                for(i=1;#cursor)if(cursor[i]<32 || cursor[i]==127)return null,"INVALID_CURSOR",{networkRequests=0};
+                if(count===null)count=20;
+                if(type(count)!="number" || count<1 || count>50 || count!=..math.floor(count))return null,"INVALID_COUNT",{networkRequests=0};
+                var pairs=[["comment_source","4"],["server_channel","18"],["group_id",vid],["group_type","30"],
+                    ["comment_type","4"],["sort","1"],["need_count","true"],["book_id",sid],["req_type","0"],
+                    ["business_param",..JSON.stringify({need_count=true;book_id=sid;req_type=0})],["count",tostring(count)],["cursor",cursor]];
+                var root,err,diag=client.request("comments",pairs,null,vid);
+                if(!root)return null,err,diag;
+                var page;page,err=parseComments(root,sid,vid,cursor);return page,err,diag;
+            };
+            getStats=function(){return client.getStats();}
+        };
+    };
+}
+/*****intellisense()
+hongguo.social.create(profile,options) = 只读统计与评论客户端，不登录、不注册、不发表/点赞
+hongguo.social.create() = !hg_social.
+!hg_social.getSeriesStats(seriesId) = 一次 metadata preload 读取整剧收藏和各集点赞/评论统计；整剧点赞不采用未验证 digg_cnt
+!hg_social.getEpisodeStats(seriesId,episodeId) = 精确匹配该集，整剧与分集口径分开；没有隐式评论补请求
+!hg_social.getComments(seriesId,episodeId,options) = options: cursor/count；返回公开评论和服务端不透明 nextCursor
+!hg_social.getStats() = 请求计数
+hongguo.social.parseSeriesStats(root,seriesId) = 离线投影；缺失计数 null，真实 0 保留
+hongguo.social.parseComments(root,seriesId,episodeId,inputCursor) = 离线评论投影，不导出用户 ID 或追踪数据
+end intellisense*****/

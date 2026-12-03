@@ -1,0 +1,63 @@
+/* Native shell states. The two design stylesheets are unchanged from the approved prototype. */
+#notice:not([hidden]),#player-state:not([hidden]){padding-block:8px;color:var(--secondary);font-size:13px;border-bottom:1px solid var(--edge)}
+#player-state button{margin-left:1em;color:var(--fruit)}
+.rank-card,.rec-card,.poster-card,.rank-row,.result{text-align:left}.rank-row{width:100%}
+.rank-tools{flex-wrap:wrap;justify-content:flex-end}.shelf-note{padding:16px 0;color:var(--muted);font-size:14px}.rank-track>.shelf-note{grid-column:1/-1;white-space:nowrap}.episodes button:disabled,.segment button:disabled,#loadHome:disabled,.primary:disabled{opacity:.55}
+.login{position:relative}.login[data-auth="verified"] .icon,.login[data-auth="saved"] .icon{color:var(--fruit)}.login[data-auth="verified"]::after,.login[data-auth="saved"]::after{content:"";position:absolute;top:-1px;left:14px;width:7px;height:7px;border-radius:50%;border:1px solid var(--bar);background:var(--fruit)}.login[data-auth="saved"]::after{background:var(--bar);border-color:var(--fruit)}
+#history-source{margin:0 0 18px}.login span{max-width:9em;overflow:hidden;text-overflow:ellipsis}.backlink:focus-visible,.stage button:focus-visible{outline-offset:1px}
+.compact-meta{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.watch-title{user-select:text}
+.watch-commands{display:flex;align-items:center;flex:none;gap:6px}
+.watch-commands button{display:grid;place-items:center;min-height:34px;border:1px solid transparent;border-radius:6px;white-space:nowrap;font-size:13px}
+.watch-play{color:#ff9a90;background:var(--fruit-soft)}
+.watch-detail{color:var(--secondary);background:var(--surface)}
+.watch-commands button:enabled:hover{color:var(--text);border-color:#666167}
+.watch-commands button:disabled{opacity:.45}
+.watch-commands button:focus-visible{outline-offset:-2px}
+.history-row{flex-wrap:wrap}
+.history-row .row-media{flex:1 1 210px}
+.history-row .watch-title{display:block;-webkit-line-clamp:unset;overflow:visible}
+.history-row .watch-commands{margin-left:auto}
+.history-row .watch-commands button{padding-inline:10px}
+.resume-card{gap:8px;padding-right:8px}
+.resume-card .cover{width:48px}
+.resume-card .cover.missing{font-size:21px}
+.resume-card .copy{flex:1}
+.resume-card .watch-title{display:block;font-size:15px;line-height:1.35;white-space:nowrap;text-overflow:ellipsis}
+.resume-meta{display:flex;align-items:center;gap:6px;margin-top:1px}
+.resume-meta .meta{flex:1;min-width:0;margin:0;font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-variant-numeric:tabular-nums}
+.resume-meta .watch-commands{gap:2px}
+.resume-meta .watch-commands button{width:26px;min-height:26px;background:transparent}
+.resume-meta .watch-commands button:enabled:hover{background:#ffffff12;border-color:transparent}
+.resume-meta .icon{width:15px;height:15px}
+@media(max-width:1020px){#resume-items{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:510px){#resume-items{grid-template-columns:minmax(0,1fr)}}
+.result-entry{display:flex;flex-direction:column;min-width:0;background:var(--surface);border-radius:var(--radius)}
+.result-entry>.result{width:100%;flex:1;background:none}
+.result-stats{display:flex;align-items:baseline;flex-wrap:wrap;gap:5px 10px;padding:2px 12px 8px;color:var(--muted);font-size:12px}
+.card-metrics-btn{min-height:24px;padding-inline:2px;color:var(--secondary)}.card-metrics-btn[aria-disabled=true]{color:var(--muted);cursor:default}
+.review-empty .line-head{margin-bottom:6px}
+.related-panel{margin-top:18px}
+.related-bar{display:flex;align-items:baseline;flex-wrap:wrap;gap:0 10px}
+.related-bar h2{font-size:16px;line-height:1.4}.related-source{color:var(--muted);font-size:12px}
+.related-all{margin-left:auto;min-height:34px;color:#ffa59c}.related-all[aria-expanded=true]{color:var(--text)}
+.related-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,230px),1fr));gap:7px}
+.related-collection{list-style:none;padding:0;margin:8px 0 0}.related-collection li{min-width:0}
+.related-card{display:flex;align-items:center;gap:8px;width:100%;min-height:34px;padding:6px 10px;border:1px solid var(--edge);border-radius:5px;background:var(--surface);font-size:13px;color:var(--secondary);text-align:left}
+button.related-card:hover{background:#303035;color:var(--text)}.related-card[aria-current=true]{color:#ffa59c;background:var(--fruit-soft)}
+.related-kind{color:#ffa59c;flex:none;font-size:12px}.related-title{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+/* Homepage discovery is a trailing shelf link, not a new row or a card. */
+.rec-strip{--rec-cols:4;--rec-more-width:74px;display:flex;flex-wrap:wrap;gap:var(--gap)}
+.rec-strip #recommended{display:contents}
+.rec-strip .rec-card{flex:0 0 calc((100% - var(--rec-cols)*var(--gap) - var(--rec-more-width))/var(--rec-cols))}
+.rec-more{align-self:center;justify-content:center;flex:0 0 var(--rec-more-width);min-height:42px;white-space:nowrap}
+@media(max-width:920px){.rec-strip{--rec-cols:2}}
+@media(max-width:510px){
+  .rec-strip{--rec-more-width:36px}
+  .rec-more span{display:none}
+  .rec-more .icon{width:18px;height:18px}
+}
+.discover-grid{margin-bottom:8px}.discover-grid .cover{width:100%}
+.discover-foot{display:grid;justify-items:center;text-align:center;gap:10px;padding:22px 0 18px;color:var(--muted);overflow-anchor:none}
+.discover-foot .shelf-note{padding:0}.discover-foot button[aria-disabled=true]{opacity:.58;cursor:default}
+@media(max-width:530px){.bar{gap:12px}.routes{gap:8px}.wordmark b{display:none}.utility{gap:8px}.login span{max-width:5em}}

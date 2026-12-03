@@ -1,0 +1,159 @@
+
+// PlaybackModel v1: metadata only. Resolving must not open a media session.
+//
+// The provider-facing stream contract is deliberately normalized:
+//   mimeType   = "video/mp4"
+//   codec_type = h264 | avc1[.*] | hevc | hvc1[.*] | hev1[.*] | bytevc1 | bytevc2
+//   quality    = the quality number (360/480/720/1080...), or definition/dimensions
+//                from which the resolver can derive that number.
+//
+// `codec_type` is the only codec authority. Do not infer a codec by searching
+// URLs, keys, descriptions, or any other provider field.
+
+	namespace hongguo.playback.resolver {
+    var validId = function(id){
+        return type(id) == "string" && #id > 0 && #id <= 64 && ..string.match(id,"^[A-Za-z0-9_-]+$");
+    };
+
+    var positiveInteger = function(value){
+        return type(value) == "number" && value%1 == 0 && value > 0;
+    };
+
+    // Quality is normalized without looking at opaque provider fields. For
+    // portrait sources min(vwidth,vheight) is the familiar 360/720/1080 tier.
+    var qualityOf = function(stream){
+        if(positiveInteger(stream.quality)) return stream.quality;
+
+        if(type(stream.definition) == "string"){
+            var digits = ..string.match(stream.definition,"^(\d+)[pP]$");
+            if(digits){
+                var quality = (tonumber(digits));
+                if(positiveInteger(quality)) return quality;
+            }
+        }
+
+        var width,height = stream.width,stream.height;
+        if(!positiveInteger(width) || !positiveInteger(height)) width,height = stream.vwidth,stream.vheight;
+        if(positiveInteger(width) && positiveInteger(height)) return ..math.min(width,height);
+        return null;
+    };
+
+    // Returns a strict capability rank. Zero means the codec cannot be sent
+    // to the desktop player. bytevc2 is intentionally an exact structured
+    // value check, never a fuzzy search through the model.
+    var codecRank = function(stream){
+        var codec = ..string.lower(stream.codec_type);
+        if(codec === "bytevc2") return 0;
+
+        if(codec === "hevc" || codec === "h265" || codec === "hvc1" || codec === "hev1"
+            || ..string.match(codec,"^hvc1\.") || ..string.match(codec,"^hev1\.")) return 4;
+        if(codec === "bytevc1") return 3;
+        if(codec === "h264" || codec === "avc1" || ..string.match(codec,"^avc1\.[a-fA-F0-9]{6}$")) return 2;
+        return 0;
+    };
+
+    var bitrateOf = function(stream){
+        if(type(stream.bitrate) == "number" && stream.bitrate > 0) return stream.bitrate;
+        return 0;
+    };
+
+    var project = function(clipId,title,candidate){
+        var stream = candidate.stream;
+        return {
+            clipId=clipId;
+            title=title;
+            streamId=stream.id;
+            mimeType=stream.mimeType;
+            codec_type=stream.codec_type;
+            quality=candidate.quality;
+            mediaInfo=(positiveInteger(stream.width) && positiveInteger(stream.height))
+                ? {width=stream.width;height=stream.height;rotate=stream.rotate}
+                : ((positiveInteger(stream.vwidth) && positiveInteger(stream.vheight))
+                    ? {width=stream.vwidth;height=stream.vheight;rotate=stream.rotate} : null)
+        };
+    };
+
+    // Exact 1080p wins over every other tier. If no 1080p exists, choose the
+    // highest desktop tier (>=720p), then the safer codec and bitrate.
+    var better = function(candidate,selected){
+        if(!selected) return true;
+
+        var candidate1080 = candidate.quality === 1080;
+        var selected1080 = selected.quality === 1080;
+        if(candidate1080 != selected1080) return candidate1080;
+
+        if(candidate.quality != selected.quality) return candidate.quality > selected.quality;
+        if(candidate.codecRank != selected.codecRank) return candidate.codecRank > selected.codecRank;
+        if(candidate.bitrate != selected.bitrate) return candidate.bitrate > selected.bitrate;
+        return candidate.index < selected.index;
+    };
+
+    create = function(getModel){
+        if(type(getModel) != "function") return null,"INVALID_PROVIDER";
+        return {
+            resolve = function(clipId,streamId){
+                if(!validId(clipId) || (streamId !== null && !validId(streamId))) return null,"INVALID_ID";
+
+                var m,err = getModel(clipId);
+                if(m === null){
+                    // Only public contract codes pass through; provider diagnostics never do.
+                    if(err === "PLAYBACK_DENIED" || err === "LINK_EXPIRED" || err === "INVALID_MODEL") return null,err;
+                    if(err) return null,"MODEL_UNAVAILABLE";
+                    return null,"CLIP_NOT_FOUND";
+                }
+
+                if(type(m) != "table" || m.version !== 1 || m.clipId !== clipId || type(m.title) != "string" || !#m.title || !..table.isArrayLike(m.streams)) return null,"INVALID_MODEL";
+                var count = ..table.len(m.streams);
+                if(count > 64) return null,"INVALID_MODEL";
+
+                var seen = {};
+                var explicit;
+                var selected;
+                var hasVideo = false;
+                var hasDesktopVideo = false;
+                var hasPlayableBelowDesktop = false;
+
+                for(i=1;count){
+                    var s = m.streams[i];
+                    if(type(s) != "table" || !validId(s.id) || seen[s.id] || type(s.codec_type) != "string" || !#s.codec_type || type(s.mimeType) != "string" || !#s.mimeType) return null,"INVALID_MODEL";
+                    seen[s.id] = true;
+
+                    var isVideo = s.mimeType === "video/mp4";
+                    var quality = isVideo ? qualityOf(s) : null;
+                    if(isVideo && !quality) return null,"INVALID_MODEL";
+
+                    var candidate = {
+                        stream=s;
+                        quality=quality;
+                        codecRank=codecRank(s);
+                        bitrate=bitrateOf(s);
+                        index=i
+                    };
+
+                    if(isVideo){
+                        hasVideo = true;
+                        if(quality >= 720) hasDesktopVideo = true;
+                        if(candidate.codecRank > 0){
+                            if(quality >= 720 && streamId === null && better(candidate,selected)) selected = candidate;
+                            if(quality < 720) hasPlayableBelowDesktop = true;
+                        }
+                    }
+                    if(streamId !== null && s.id === streamId) explicit = candidate;
+                }
+
+                if(streamId !== null && !seen[streamId]) return null,"STREAM_NOT_FOUND";
+                if(streamId !== null){
+                    if(!explicit || explicit.stream.mimeType !== "video/mp4") return null,"UNSUPPORTED_STREAM";
+                    if(explicit.codecRank == 0) return null,"UNSUPPORTED_CODEC";
+                    if(explicit.quality < 720) return null,"NO_DESKTOP_QUALITY";
+                    return project(clipId,m.title,explicit);
+                }
+
+                if(selected) return project(clipId,m.title,selected);
+                if(hasDesktopVideo) return null,"UNSUPPORTED_CODEC";
+                if(hasPlayableBelowDesktop || hasVideo) return null,"NO_DESKTOP_QUALITY";
+                return null,"UNSUPPORTED_STREAM";
+            }
+        };
+    };
+}

@@ -1,0 +1,68 @@
+/* Fixed read-only App endpoints shared by discovery and social user libraries.
+   No registration, login, retries, redirects or playback resolution. */
+import hongguo.protocol.openCatalog;
+namespace hongguo.protocol.openReadClient {
+    var catalog=..hongguo.protocol.openCatalog;
+    buildRequest=function(signer,profile,action,pairs,body,vid,now){
+        var path;
+        if(action=="discovery") path="/reading/bookapi/bookmall/cell/change/v";
+        elseif(action=="engagement") path="/novel/player/multi_video_detail/preload/v1";
+        elseif(action=="comments"){
+            if(type(vid)!="string" || !..string.match(vid,"^[1-9][0-9]{3,24}$")) return null,"INVALID_EPISODE_ID";
+            path="/novel/commentapi/comment/list/"++vid++"/v1/";
+        }
+        else return null,"INVALID_ACTION";
+        var base,err=catalog.devicePairs(profile);
+        if(!base) return null,err;
+        for(_,p in pairs){
+            var replaced=false;
+            for(_,b in base) if(b[1]===p[1]){b[2]=p[2];replaced=true;break;}
+            if(!replaced) ..table.push(base,p);
+        }
+        if(now===null) now=..time.stamp();
+        var signed;
+        signed,err=signer.sign(base,now,profile.device_id_str,body);
+        if(!signed) return null,err;
+        var h=signed.headers,random=..crypt.random(4);
+        if(!random) return null,"RANDOM_FAILED";
+        h["User-Agent"]=..hongguo.protocol.openRegistration.userAgent(profile.device);
+        h["x-ss-dp"]="8662";h.lc="101";h["Accept-Encoding"]="identity";
+        h["x-reading-request"]=tostring(now)++"-"++(..hongguo.protocol.openSign.bits.readLE(random,0)&0x7fffffff);
+        h.Cookie="passport_csrf_token=; passport_csrf_token_default=; store-region="++(profile.store_region:"")
+            ++"; store-region-src="++(profile.store_region_src:"")++"; install_id="++profile.install_id_str++"; ttreq="++profile.ttreq;
+        var method="GET";
+        if(body!==null) method="POST";
+        return {url="https://api5-normal-sinfonlinea.fqnovel.com"++path++"?"++signed.query;method=method;headers=h;body=body};
+    };
+    create=function(profile,options){
+        var ok,err=catalog.validateGuest(profile);
+        if(!ok) return null,err;
+        profile=..table.clone(profile);
+        if(options===null) options={};
+        var signer=options.signer;
+        if(!signer){signer,err=..hongguo.protocol.openSign.request.create();if(!signer)return null,err;}
+        var send=options.transport:catalog.sendRequest,clock=options.clock:..time.stamp;
+        var requests=0;
+        return {
+            request=function(action,pairs,body,vid){
+                var req,e=buildRequest(signer,profile,action,pairs,body,vid,clock());
+                if(!req)return null,e,{networkRequests=0};
+                requests++;
+                var response;
+                response,e=send(req);
+                var diag={networkRequests=1;httpStatus=response[["status"]];responseBytes=#response[["body"]]};
+                if(!response)return null,e:"NETWORK_ERROR",diag;
+                var data,code;
+                data,e,code=catalog.decodeResponse(response.status,response.body);
+                diag.serviceCode=code;
+                return data,e,diag;
+            };
+            getStats=function(){return {requests=requests;automaticRetries=0;registrationRequests=0};}
+        };
+    };
+}
+/*****intellisense()
+hongguo.protocol.openReadClient.create() = 创建仅固定只读端点的本机客户端；复用已有匿名身份\n!hg_read_client.
+!hg_read_client.request(action,pairs,body,vid) = 协议层内部使用，返回解码响应、错误码、无敏感字段诊断
+!hg_read_client.getStats() = 请求计数，不自动重试或注册
+end intellisense*****/

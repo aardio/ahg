@@ -1,0 +1,117 @@
+import win.ui;
+import web.view;
+import win.ui.atom;
+import wsock.tcp.simpleHttpServer;
+import hongguo.app.accountHost;
+import hongguo.app.homeHost;
+import hongguo.app.webSearch;
+import hongguo.app.watchHost;
+import hongguo.app.navigation;
+
+var mainForm = win.form(text="红果桌面客户端 v1.5";right=1160;bottom=780;bgcolor=0x140F0D);
+
+if(!_AARDIO_AUTOS_INVOKED){
+	var atom,hwnd = mainForm.atom("ahg1F2B616D6E874453BD475B4159819D92");
+	if(!atom){win.quitMessage();return;}	
+}
+
+var navigationOptions = {videoCache=true};
+var accountOptions = {};
+if(!navigationOptions.workerFactory){
+    import hongguo.app.deviceProfile;
+    var setup={
+        initialize=true
+    };
+    var existing,code=hongguo.app.deviceProfile.openLocal(setup);
+    if(!existing && hongguo.app.deviceProfile.needsSetup(code) && setup.initialize){
+        // Commit the local sign-out before the worker can save a replacement device.
+        // A close/crash between the two operations must not restore the old login.
+        import hongguo.app.account;
+        accountOptions.forgetSessionOnStart=true;
+        var localAccount=hongguo.app.account.create(accountOptions);
+        if(localAccount && !localAccount.status().storageError)accountOptions.forgetSessionOnStart=null;
+        else setup.blocked=true;
+        if(localAccount)localAccount.close();
+    }
+    navigationOptions.workerOptions={profileSetup=setup};
+}
+var navigation,err = hongguo.app.navigation.create(mainForm,navigationOptions);
+if(!navigation){mainForm.close();return win.msgboxErr(err);}
+
+// Create the optional frontend last. Export only explicit public operations,
+// never the adapter/controller/Provider object or a private worker result.
+var account = hongguo.app.accountHost.create(mainForm,accountOptions);
+navigationOptions.cacheOwner=account.getCacheEpoch;
+navigationOptions.isAnonymous=function(){
+    var s=account.snapshot();return s.ready && !s.initializing && !s.storageError && !s.loggedIn;
+};
+var watchOptions = {};
+if(!watchOptions.root && accountOptions.sessionPath)watchOptions.root=accountOptions.sessionPath++".watch";
+var watch=hongguo.app.watchHost.create(account,watchOptions);navigationOptions.watch=watch;
+var homeOptions = {};
+if(homeOptions.autoLoad===null)homeOptions.autoLoad=true;
+var home = hongguo.app.homeHost.create(mainForm,navigation,homeOptions);
+var search=hongguo.app.webSearch.create(navigation);
+navigationOptions.beginNextSeason=search.beginNextSeason;
+// Enrich only the selected, accepted directory; the episode grid never waits for website notes.
+navigationOptions.onDirectory=function(series,ref,jobId){
+    var r=home.readNotes(series.id,ref,series,jobId);return r.accepted,r.errorCode;
+};
+var closingApp=false;
+var shutdown=function(){
+    if(closingApp)return;
+    closingApp=true;
+    hongguo.app.requestGate.close(navigation.getContentGate());
+    search.close();home.destroy();navigation.destroy();watch.destroy();account.destroy();
+};
+// Retire actors/media while HWNDs are still alive, not deep inside WM_DESTROY.
+mainForm.onClose=function(){if(closingApp)return false;shutdown();};
+mainForm.onDestroy=function(){
+    shutdown(); // fallback for direct DestroyWindow / system teardown
+    // The application must also exit if a retired, hidden player is still draining.
+    win.quitMessage();
+};
+var wb = web.view(mainForm,{userDataDir=io.appData("aar-hongguo/webview-v1")});
+wb.export({
+    loadOnlineHome=function(revision){return home.load(revision);};
+    loadAppRank=function(){return home.loadAppRank();};
+    loadDiscover=function(){return home.loadDiscover();};
+    cancelHomeLoad=function(){return home.cancel();};
+
+    searchCatalog=function(keyword){
+        var ack=search.start(keyword);
+        if(ack.accepted)home.discardSummary(); // the old search must not seed a late result into the new one
+        return ack;
+    };
+    readCardMetrics=function(id,listRef){ return home.readSummary(id,listRef); };
+    getSeries=function(seriesId,listRef){
+        if(type(listRef)!="string")return {errorCode="INVALID_SERIES_ID"};
+        var cap=navigation.getAppAvailability();
+        if(!cap.initializing && !cap.ready)return home.readNotes(seriesId,listRef); // public synopsis only
+        return navigation.getSeries(seriesId,listRef);
+    };
+    openOfficialSeries=function(id,ref){
+        if(type(ref)!="string" || !hongguo.app.catalogModel.validId(id) || !navigation.containsVisible(ref,id))return {errorCode="INVALID_SERIES_ID"};
+        if(!raw.execute("https://hongguoduanju.com/detail?series_id="++id))return {errorCode="BROWSER_OPEN_FAILED"};
+        return {opened=true};
+    };
+    openEpisode=function(clipId,jobId){ return navigation.openVisibleEpisode(clipId,jobId); };
+    closeEpisode=function(){ return navigation.closeEpisode(); };
+    resumeWatch=function(ref,sid,eid){return navigation.resumeWatch(ref,sid,eid);};
+    clearWatchHistory=function(ref,revision){return watch.clear(ref,revision);};
+    setWatchRecording=function(enabled){return watch.setRecording(enabled);};
+    getNavigationState=function(homeRevision,notesVersion,watchRevision,cardRevision,detailJobId,seriesSeen,searchSeen,detailId,detailRef,relatedSeen){
+        if(closingApp)return {closing=true};
+        navigation.setDetailVisit(detailJobId);
+        var s=navigation.snapshot(seriesSeen,true);s.home=home.poll(homeRevision);s.notes=home.pollNotes(notesVersion);s.watch=watch.poll(watchRevision);
+        search.project(s,searchSeen,detailId,detailRef,relatedSeen);
+        s.cardMetrics=navigation.pollCardMetrics(cardRevision);s.summaryJob=home.pollSummaryJob();return s;
+    };
+    retryStartup=function(){ return navigation.retryStartup(); };
+    showAccount=function(){ return account.open(); };
+    getAccountState=function(){ return account.snapshot(); }
+});
+wb.go("/res/shell/index.html");
+
+mainForm.show();
+win.loopMessage();

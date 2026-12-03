@@ -1,0 +1,319 @@
+/*
+Search the ordinary public website in a separate WebView. No App identity, player,
+JS exports from the shell, API signatures or private search endpoints are used.
+*/
+
+import hongguo.app.catalogModel;
+import hongguo.discovery.relatedSeries;
+import JSON;
+import thread.channel;
+namespace hongguo.app.webSearch {
+    var catalog=..hongguo.app.catalogModel, related=..hongguo.discovery.relatedSeries;
+    var lookupCooldown=300000;
+    var query=function(value){
+        var q=catalog.query(value);
+        if(q && q!=="." && q!=="..")return q;
+    };
+    var dom = /**
+(q => {
+    if(location.href === 'about:blank') return null;
+    if(location.protocol === 'chrome-error:') return {errorCode:'NETWORK_ERROR'};
+    if(location.origin !== 'https://hongguoduanju.com') return {errorCode:'WEB_SEARCH_REDIRECT'};
+    if(!location.pathname.startsWith('/search/') || decodeURIComponent(location.pathname.slice(8)) !== q)
+        return {errorCode:'WEB_SEARCH_REDIRECT'};
+    const body = document.body?.innerText || '';
+    if(/^(访问受限|安全验证|请完成验证|Too Many Requests|Access Denied|403 Forbidden)/im.test(body)) return {errorCode:'WEB_SEARCH_RESTRICTED'};
+    const rows=[], seen=new Set();
+    for(const a of document.querySelectorAll('a[href*="/detail?"]')) {
+        const url=new URL(a.href), id=url.searchParams.get('series_id');
+        if(url.origin!==location.origin || url.pathname!=='/detail' || !/^[1-9][0-9]{3,24}$/.test(id||'') || seen.has(id)) continue;
+        const im=a.querySelector('img');
+        const title=(a.querySelector('h2,h3,h4')?.textContent?.trim() || im?.alt?.trim() || a.textContent.trim()).slice(0,256);
+        if(!title) continue;
+        seen.add(id); rows.push({id,title,coverJpeg:(im?.getAttribute('src')||'').slice(0,200)});
+        if(rows.length>=50) break;
+    }
+    if(rows.length) return {items:rows};
+    if(/^(暂无搜索结果|暂无相关结果|未找到相关(短剧|结果)|没有找到相关(短剧|结果))[。！!]?$/m.test(body)) return {items:[]};
+    return null; // loading or site changed: never present a timeout as an empty catalog
+})
+**/;
+    var worker=function(output,stop,url,js,profileDir){
+        import win.ui;
+        import web.view;
+        var w;
+        var ok,data=call(function(){
+            if(stop.len())return {errorCode="SUPERSEDED"};
+            w=web.view(,{userDataDir=profileDir});
+            if(!w || !w.browser)return {errorCode="WEB_SEARCH_VIEW_FAILED"};
+            w.onNewWindow=lambda(u) true;
+            w.go(url);
+            var endAt=time.tick()+14000,state,pending=false,nextRead=0;
+            while(!state && time.tick()<endAt && !stop.len()){
+                if(!pending && time.tick()>=nextRead){
+                    pending=true;nextRead=time.tick()+250;
+                    w.eval(js,function(value){state=value;pending=false;});
+                }
+                win.delay(40);
+            }
+            if(stop.len())return {errorCode="SUPERSEDED"};
+            return state:{errorCode="WEB_SEARCH_PAGE_UNAVAILABLE"};
+        },null);
+        if(!stop.len())output.send(ok ? data : {errorCode="WEB_SEARCH_VIEW_FAILED"});
+        if(w && w.browser)w.closeAndWait();
+    };
+    create=function(nav,profileDir,searchWorker){
+        if(!profileDir)profileDir=..io.appData("aar-hongguo/site-search");
+        if(searchWorker===null)searchWorker=worker;
+        var flight,last,viewQuery;
+        var serial=0,view={items=[]},closed=false,restricted=false;
+        var detail,playback;
+        var relatedRevision=1,collections={},order=[];
+        var pending=lambda(r) r && !r.done;
+        var matches=function(r,job){
+            var want=r[["want"]];
+            return want && job.lookup && r.collection===job.collection && want.query===job.query && want.season===job.season;
+        };
+        var newLookup=function(id,title){
+            var a=related.parse(title),q=a && query(a.query),c;
+            if(q){
+                var key=a.key;c=collections[key];
+                if(c)..table.remove(order,..table.find(order,key));
+                else {
+                    if(#order>=16){
+                        for(i=1;#order){
+                            var k=order[i],old=collections[k];
+                            if(old===detail[["collection"]] || old===playback[["collection"]])continue;
+                            if(old.view){nav.dropRelated(old.view.listRef);relatedRevision++;}
+                            ..table.remove(order,i);collections[k]=null;break;
+                        }
+                    }
+                    c={query=q;rows=[];ids={};revision=0;content=0;searched={};terms=[]};collections[key]=c;
+                }
+                ..table.push(order,key);
+            }
+            return {id=id;title=title;analysis=a;collection=c;done=!c;attempts=0;tried={}};
+        };
+        var release=function(cancel=false){
+            var job=flight;if(!job)return;
+            flight=null;
+            if(cancel)job.stop.send(true);
+            ..raw.closeHandle(job.handle);
+        };
+        var cancelUnused=function(){
+            if(flight[["lookup"]] && !matches(detail,flight) && !matches(playback,flight))release(true);
+        };
+        var launch=function(q,target){
+            var out=..thread.channel(1),stop=..thread.channel(1);
+            var url="https://hongguoduanju.com/search/"++..string.hex(q,"%");
+            var js=dom++"("++..JSON.stringify(q)++")";
+            var h=..thread.create(searchWorker,out,stop,url,js,profileDir);if(!h)return false;
+            flight={lookup=!!target;query=q;season=target[["want"]][["season"]];collection=target[["collection"]];
+                out=out;stop=stop;handle=h;deadline=..time.tick()+23000};return true;
+        };
+        var finish=function(target,code,id){
+            if(!pending(target))return;
+            target.done=true;target.want=null;
+            if(target===playback){
+                target.result={id=id;errorCode=code};target.finishedAt=..time.tick();
+            }
+            else relatedRevision++;
+        };
+        var collect=function(target,items,season,q){
+            var c=target.collection,group=related.related(target.analysis,items),before=#c.rows;
+            // A noisy search can also fill other holes, but only a matching
+            // season number can nominate a card for a particular shortcut.
+            for(_,m in group.items){
+                var card=m.item,id=card[["id"]];
+                if(#c.rows>=50)break;
+                if(catalog.validId(id) && !c.ids[id]){c.ids[id]=true;..table.push(c.rows,card);}
+            }
+            if(!season)c.baseAt=..time.tick();
+            else {
+                if(c.searched[q]===null){
+                    if(#c.terms>=64)c.searched[..table.shift(c.terms)]=null;
+                    ..table.push(c.terms,q);
+                }
+                c.searched[q]=..time.tick();
+            }
+            c.revision++;
+            if(#c.rows!==before)c.content++;
+        };
+        var paintDetail=function(target){
+            var c=target.collection;
+            if(!c || target.shown===c.content || !#c.rows)return;
+            target.shown=c.content;
+            var seed={id=target.id;title=target.title};
+            var v=c.view,rows=[];
+            if(v){
+                for(_,card in c.rows)if(!c.published[card.id])..table.push(rows,card);
+            }
+            else rows=..table.slice(c.rows);
+            // A selected native member can appear in the browsing collection,
+            // but it never becomes search evidence for automatic playback.
+            if(!c.published[[seed.id]] && !c.ids[seed.id])..table.unshift(rows,seed);
+            if(#rows){
+                var v2=nav.publishShelf("web.related",rows,v[["listRef"]]);if(!v2)return;
+                if(!v){c.view=v2;c.published={};v=v2;}
+                else ..table.append(v.items,v2.items);
+                for(_,card in v2.items)c.published[card.id]=true;
+            }
+            var r=v && related.resolve(seed,v.items);
+            if(r && #r.items>1){
+                relatedRevision++;r.listRef=v.listRef;r.version=relatedRevision;target.result=r;
+            }
+        };
+        var settle=function(){
+            if(!flight)return;
+            var job=flight,m=flight.out.receive(0);
+            if(!m && ..time.tick()<job.deadline)return;
+            release(!m);
+            if(!m)m={errorCode="WEB_SEARCH_PAGE_UNAVAILABLE"};
+            var code=m.errorCode;
+            if(job.lookup){
+                var p=matches(playback,job) && playback,d=matches(detail,job) && nav.containsVisible(detail.ref,detail.id) && detail;
+                if(!p && !d)return;
+                if(!code && !..table.isArray(m.items))code="INVALID_RESPONSE";
+                if(code){
+                    if(code==="WEB_SEARCH_RESTRICTED")restricted=true;
+                    finish(p,code);finish(d,code);return;
+                }
+                if(job.season){
+                    if(p){p.tried[job.query]=true;p.attempts++;}
+                    if(d){d.tried[job.query]=true;d.attempts++;}
+                }
+                collect(p:d,m.items,job.season,job.query);
+                return;
+            }
+            if(code==="WEB_SEARCH_RESTRICTED")restricted=true;
+            if(!code){
+                var v;
+                if(..table.isArray(m.items))v,code=nav.publishShelf("web.search",m.items);
+                if(v){view=v;viewQuery=job.query;}
+                elseif(!code)code="INVALID_RESPONSE";
+            }
+            if(code){
+                if(playback[["want"]][["query"]]===job.query)finish(playback,code);
+                if(detail[["want"]][["query"]]===job.query)finish(detail,code);
+            }
+            last={jobId=job.id;errorCode=code;listRef=view.listRef};
+        };
+        var selectDetail=function(id,ref,halted){
+            // Never take a title/search term from the page; use its exact native list member.
+            if(detail && detail.id===id && detail.ref===ref && !halted && nav.containsVisible(ref,id))return;
+            var title=!halted && nav.visibleTitle(ref,id);
+            if(detail || title)relatedRevision++;
+            detail=null;
+            if(title){detail=newLookup(id,title);detail.ref=ref;}
+        };
+        var prepare=function(target){
+            if(!target)return;
+            var c=target.collection;
+            if(c && view.listRef && c.manualRef!==view.listRef){
+                var want=target.want;
+                if(c.query===viewQuery || (want[["season"]] && want.query===viewQuery)){
+                    c.manualRef=view.listRef;collect(target,view.items,want[["query"]]===viewQuery ? want.season : null,viewQuery);
+                }
+            }
+            var automatic=target===playback;
+            if(!automatic)paintDetail(target);
+            if(!pending(target))return;
+            if(restricted){finish(target,"WEB_SEARCH_RESTRICTED");return;}
+            if(target.want && target.planned===c.revision)return;
+            target.planned=c.revision;
+            if(!automatic && c.baseAt===null){target.want={query=c.query};return;}
+
+            // Playback knows its title and season independently of the broad
+            // search. Use observed cards, then the full adjacent title. Only
+            // fall back to the broad term for missing evidence or season style.
+            var limit=automatic ? 2 : 12,now=..time.tick();
+            if(!automatic && target.attempts>=limit){finish(target);return;}
+            var task=related.probe(target,c.rows,!automatic,function(q,n){
+                var searched=c.searched[q];
+                return !target.priorError && target.attempts<limit && !target.tried[q] && query(q)
+                    && (searched===null || now-searched>=lookupCooldown);
+            });
+            if(task[["query"]]){target.want=task;return;}
+            if(automatic && !task && !target.priorError && (c.baseAt===null || now-c.baseAt>=lookupCooldown)){
+                target.want={query=c.query};return;
+            }
+            finish(target,!task ? target.priorError : null,task[["nextId"]]:null);
+        };
+        var driveRelated=function(){
+            if(detail && !nav.containsVisible(detail.ref,detail.id)){detail=null;relatedRevision++;}
+            prepare(playback);prepare(detail);cancelUnused();
+            settle();prepare(playback);prepare(detail);cancelUnused();
+            // A background playback lookup lets the current detail request
+            // finish. At EOF an optional detail query must not delay playback.
+            // A shared term keeps its worker; only defer a broad detail query.
+            if(pending(playback) && !playback.early && flight[["lookup"]] && !matches(playback,flight) && matches(detail,flight)){
+                if(flight.season){detail.tried[flight.query]=true;detail.attempts++;detail.want=null;}
+                release(true);prepare(detail);
+            }
+            var target=pending(playback) ? playback : (pending(detail) ? detail : null);
+            if(target && !flight && !launch(target.want.query,target))finish(target,"WEB_SEARCH_VIEW_FAILED");
+        };
+        return {
+            start=function(keyword){
+                if(closed)return {errorCode="CONTROLLER_CLOSED"};
+                var q=query(keyword);if(!q)return {errorCode="INVALID_QUERY"};
+                settle();if(restricted)return {errorCode="WEB_SEARCH_RESTRICTED"};
+                if(flight){
+                    if(!flight.lookup)return {errorCode="BUSY"};
+                    // An explicit search outranks both kinds of optional lookup.
+                    finish(detail,"SUPERSEDED");finish(playback,"SUPERSEDED");
+                    release(true);
+                }
+                if(!launch(q))return {errorCode="WEB_SEARCH_VIEW_FAILED"};
+                nav.dropShelf("web.search");view={items=[]};viewQuery,last=null,null;serial++;flight.id=serial;
+                return {accepted=true;jobId=serial};
+            };
+            // Native only. Early lookup pins this playing season's evidence in
+            // the bounded cache. Promotion at EOF rechecks the live cache and
+            // restrictions, and takes over any already running query.
+            beginNextSeason=function(seed,early=false){
+                if(closed || playback || !catalog.validId(seed[["id"]]))return;
+                var target=newLookup(seed.id,seed.title);target.early=early;playback=target;
+                var cancel=function(){if(playback===target){playback=null;cancelUnused();}};
+                return {
+                    poll=function(){
+                        if(playback!==target)return {errorCode="SUPERSEDED"};
+                        driveRelated();if(!target.done)return;
+                        if(!target.early)cancel();
+                        return target.result:{};
+                    };
+                    promote=function(){
+                        if(playback!==target)return false;
+                        if(!target.early)return true;
+                        target.early=false;
+                        if(target.done && target.collection){
+                            var code=target.result[["errorCode"]];
+                            if(code && (code==="SUPERSEDED" || ..time.tick()-target.finishedAt<lookupCooldown))target.priorError=code;
+                            target.done=false;target.result=null;target.tried={};target.attempts=0;
+                        }
+                        return true;
+                    };
+                    cancel=cancel
+                };
+            };
+            project=function(s,seen,detailId,detailRef,relatedSeen){
+                if(closed)return;
+                selectDetail(detailId,detailRef,s.halted);driveRelated();
+                s.searchListRef=view.listRef;s.searchResult=last;s.searchBusy=!!(flight && !flight.lookup);
+                // Results are immutable for this receipt; the page retains the cards it rendered.
+                if(seen===null || (last && !last.errorCode && seen!==last.jobId))s.items=view.items;
+                if(relatedSeen!==relatedRevision){
+                    var refs=[];
+                    for(_,k in order){var ref=collections[k][["view"]][["listRef"]];if(ref)..table.push(refs,ref);}
+                    s.related={revision=relatedRevision;refs=refs;id=detail[["id"]];ref=detail[["ref"]];
+                        view=detail[["result"]];pending=!!pending(detail)};
+                }
+            };
+            close=function(){
+                closed=true;release(true);nav.dropShelf("web.search");
+                for(_,entry in collections)if(entry.view)nav.dropRelated(entry.view.listRef);
+                detail,playback=null,null;collections={};order=[];
+            };
+        };
+    };
+}

@@ -1,0 +1,431 @@
+/*
+Related-series title rules are deliberately conservative and headless.
+This module only derives search keys and candidate season titles; it does not
+call the Red果 service or assume that a generated title exists on the platform.
+*/
+namespace hongguo.discovery.relatedSeries {
+    var maxTitleBytes=512;
+    var maxSeason=999;
+    var maxBareSeason=99;
+
+    var chineseDigits={
+        ["零"]=0;["〇"]=0;["一"]=1;["二"]=2;["两"]=2;["三"]=3;["四"]=4;
+        ["五"]=5;["六"]=6;["七"]=7;["八"]=8;["九"]=9
+    };
+    var chineseDigitText=["零","一","二","三","四","五","六","七","八","九"];
+    var chineseNumberChars="零〇一二三四五六七八九十百千万两";
+
+    // Public documentation of the formats accepted by parse().
+    supportedFormats=[
+        {style="chineseSeason";label="第 N 季";examples=["剧名第一季","剧名第2季"]};
+        {style="chinesePart";label="第 N 部";examples=["剧名第一部","剧名第2部"]};
+        {style="englishSeason";label="Season N";examples=["剧名 Season 1"]};
+        {style="shortSeason";label="SN";examples=["剧名S2"]};
+        {style="englishPart";label="Part N";examples=["剧名 Part 2"]};
+        {style="numericSuffix";label="尾部数字 N";examples=["剧名2","剧名 2","剧名(2)"]}
+    ];
+
+    var cleanTitle=function(value){
+        if(type(value)!="string")return null;
+        value=..string.trim(value);
+        if(!#value || #value>maxTitleBytes)return null;
+        if(..string.len(value)===null)return null;
+        for(i=1;#value){
+            var b=value[i];
+            if(b<32 || b==127)return null;
+        }
+        return value;
+    };
+
+    var normalizeKey=function(value){
+        value=..string.lower(value);
+        value=..string.replace(value,"[ \t\r\n]+"," ");
+        return ..string.trim(value);
+    };
+
+    var isAsciiDigits=function(value){
+        if(type(value)!="string" || !#value)return false;
+        for(i=1;#value){
+            var b=value[i];
+            if(b<48 || b>57)return false;
+        }
+        return true;
+    };
+
+    var parseArabic=function(value,allowLeadingZero){
+        if(!isAsciiDigits(value) || #value>3)return null;
+        if(!allowLeadingZero && #value>1 && value[1]==48)return null;
+        var number=0;
+        for(i=1;#value)number=number*10+value[i]-48;
+        if(number<1 || number>maxSeason)return null;
+        return number;
+    };
+
+    var chineseNumber;
+    var parseChinese=function(value){
+        if(type(value)!="string" || !#value || #value>15)return null;
+        var chars=..string.split(value),total=0,current=0,sawUnit=false;
+        for(_,ch in chars){
+            var digit=chineseDigits[ch];
+            if(digit!==null){
+                current=digit;
+                continue;
+            }
+            var unit;
+            if(ch=="十")unit=10;
+            elseif(ch=="百")unit=100;
+            elseif(ch=="千")unit=1000;
+            elseif(ch=="万")unit=10000;
+            else return null;
+            if(current==0)current=1;
+            total+=current*unit;
+            current=0;
+            sawUnit=true;
+        }
+        if(!sawUnit && #chars>1)return null;
+        var number=total+current;
+        if(number<1 || number>maxSeason)return null;
+        var canonical=chineseNumber(number);
+        var normalized=..string.replaceLiteral(value,{["两"]="二";["〇"]="零"});
+        if(normalized===canonical || (number>=10 && number<20 && normalized==="一"++canonical))return number;
+    };
+
+    var parseSeasonToken=function(value){
+        if(isAsciiDigits(value))return parseArabic(value,true),"arabic";
+        var number=parseChinese(value);
+        if(number!==null)return number,"chinese";
+    };
+
+    var trimJoiner=function(value){
+        value=..string.trim(value);
+        var marks=["-","_",":","：","（","("];
+        var changed=true;
+        while(changed && #value){
+            changed=false;
+            for(_,mark in marks){
+                if(..string.endsWith(value,mark)){
+                    value=..string.trim(..string.slice(value,1,#value-#mark));
+                    changed=true;
+                    break;
+                }
+            }
+        }
+        return value;
+    };
+
+    // Return the visible base and the separator that appeared immediately
+    // before the recognized suffix. The separator is reused when generating a
+    // neighboring title, so "剧名 2" stays "剧名 3" instead of losing spacing.
+    var splitPrefix=function(prefix){
+        var base=trimJoiner(prefix);
+        if(!#base)return null;
+        var joiner="";
+        if(..string.startsWith(prefix,base) && #prefix>#base)
+            joiner=..string.slice(prefix,#base+1,#prefix);
+        return base,joiner;
+    };
+
+    var lastByteIsDigit=function(value){
+        if(!#value)return false;
+        var b=value[#value];
+        return b>=48 && b<=57;
+    };
+
+    chineseNumber=function(number){
+        if(number<10)return chineseDigitText[number+1];
+        if(number<20)return "十"++(number%10 ? chineseDigitText[number%10+1] : "");
+        if(number<100){
+            var tens=..math.floor(number/10),ones=number%10;
+            return chineseDigitText[tens+1]++"十"++(ones ? chineseDigitText[ones+1] : "");
+        }
+        if(number<1000){
+            var hundreds=..math.floor(number/100),rest=number%100;
+            var out=chineseDigitText[hundreds+1]++"百";
+            if(rest==0)return out;
+            if(rest<10)return out++"零"++chineseDigitText[rest+1];
+            if(rest<20)return out++"一十"++(rest%10 ? chineseDigitText[rest%10+1] : "");
+            var restTens=..math.floor(rest/10),restOnes=rest%10;
+            return out++chineseDigitText[restTens+1]++"十"++(restOnes ? chineseDigitText[restOnes+1] : "");
+        }
+        return tostring(number);
+    };
+
+    var makeInfo=function(title,startPos,endPos,style,token,unit){
+        var prefix=..string.slice(title,1,startPos-1);
+        var base,joiner=splitPrefix(prefix);
+        if(!base)return null;
+
+        // A bare numeric suffix is intentionally not allowed to consume the
+        // last two digits of a longer number/title (for example "剧名2024").
+        if(style=="numericSuffix" && lastByteIsDigit(base))return null;
+
+        var season,numberStyle=parseSeasonToken(token);
+        if(season===null)return null;
+        var suffix=..string.slice(title,startPos,endPos),numericWrapper="";
+        var pos=..string.indexOf(suffix,token),head="",tail="";
+        if(pos>1)head=..string.slice(suffix,1,pos-1);
+        if(pos+#token<=#suffix)tail=..string.slice(suffix,pos+#token);
+        if(style=="numericSuffix"){
+            if(..string.startsWith(suffix,"（") && ..string.endsWith(suffix,"）"))numericWrapper="fullwidth";
+            elseif(..string.startsWith(suffix,"(") && ..string.endsWith(suffix,")"))numericWrapper="ascii";
+        }
+        var confidence="high";
+        if(style=="numericSuffix")confidence="medium";
+        return {title=title;baseTitle=base;key=normalizeKey(base);query=base;
+            season=season;style=style;numberStyle=numberStyle;unit=unit;
+            suffix=suffix;joiner=joiner;numericWrapper=numericWrapper;hasSeason=true;
+            numberToken=token;head=head;tail=tail;
+            confidence=confidence};
+    };
+
+    parse=function(value){
+        var title=cleanTitle(value);
+        if(!title)return null;
+
+        // Explicit Chinese season/part suffixes: 第一季、 第2季、 第一部 ...
+        for(_,unit in ["季","部"]){
+            var startPos,endPos,token=..string.find(title,
+                "第\s*([0-9"++chineseNumberChars++"]+)\s*"++unit++"$");
+            if(startPos){
+                var info=makeInfo(title,startPos,endPos,unit=="季" ? "chineseSeason" : "chinesePart",token,unit);
+                if(info)return info;
+            }
+        }
+
+        // English labels sometimes appear in imported or manually edited titles.
+        var startPos,endPos,token=..string.find(title,"[Ss]eason\s*([0-9]{1,3})$");
+        if(startPos){
+            var info=makeInfo(title,startPos,endPos,"englishSeason",token,"Season");
+            if(info)return info;
+        }
+        startPos,endPos,token=..string.find(title,"[Pp]art\s*([0-9]{1,3})$");
+        if(startPos){
+            var info=makeInfo(title,startPos,endPos,"englishPart",token,"Part");
+            if(info)return info;
+        }
+        startPos,endPos,token=..string.find(title,"[Ss]([0-9]{1,3})$");
+        if(startPos){
+            var info=makeInfo(title,startPos,endPos,"shortSeason",token,"S");
+            if(info)return info;
+        }
+
+        // Parenthesized numbers are checked before the plain numeric suffix.
+        startPos,endPos,token=..string.find(title,"（([1-9][0-9]?)）$");
+        if(!startPos)startPos,endPos,token=..string.find(title,"\(([1-9][0-9]?)\)$");
+        if(startPos){
+            var info=makeInfo(title,startPos,endPos,"numericSuffix",token,"numeric");
+            if(info)return info;
+        }
+
+        // The platform commonly uses an unlabelled suffix: 剧名2 / 剧名 2.
+        startPos,endPos,token=..string.find(title,"([1-9][0-9]?)$");
+        if(startPos){
+            var info=makeInfo(title,startPos,endPos,"numericSuffix",token,"numeric");
+            if(info && info.season<=maxBareSeason)return info;
+        }
+
+        return {title=title;baseTitle=title;key=normalizeKey(title);query=title;
+            season=null;style="none";numberStyle=null;unit=null;suffix="";joiner="";
+            numericWrapper="";hasSeason=false;confidence="none"};
+    };
+
+    baseTitle=function(value){
+        var info=type(value)=="table" ? value : parse(value);
+        if(!info)return null;
+        return info.baseTitle;
+    };
+
+    searchQuery=function(value){
+        return baseTitle(value);
+    };
+
+    format=function(value,season){
+        var info=type(value)=="table" ? value : parse(value);
+        if(!info || info.style=="none")return null,"SEASON_STYLE_UNKNOWN";
+        if(type(season)!="number" || season<1 || season>maxSeason || season!=..math.floor(season))return null,"INVALID_SEASON";
+        var token;
+        var original=info.numberToken;
+        if(!original || (info.style==="numericSuffix" && season>maxBareSeason))return null,"SEASON_STYLE_UNKNOWN";
+        if(info.numberStyle==="chinese"){
+            token=chineseNumber(season);
+            if(season===info.season)token=original;
+            elseif(season>=10 && season<20 && ..string.startsWith(original,"一十"))token="一"++token;
+        }
+        else {
+            token=tostring(season);
+            if(original[1]===48 && #original>#token)token=..string.repeat(#original-#token,"0")++token;
+        }
+        return info.baseTitle++info.joiner++info.head++token++info.tail;
+    };
+
+    adjacent=function(value,delta){
+        var info=type(value)=="table" ? value : parse(value);
+        if(!info || info.season===null)return null,"SEASON_UNKNOWN";
+        if(type(delta)!="number" || delta==0 || delta!=..math.floor(delta))return null,"INVALID_DELTA";
+        var season=info.season+delta;
+        if(season<1)return null,"NO_PREVIOUS_SEASON";
+        if(season>maxSeason)return null,"SEASON_OUT_OF_RANGE";
+        var title,err=format(info,season);
+        if(!title)return null,err;
+        return {title=title;query=title;baseTitle=info.baseTitle;key=info.key;
+            season=season;style=info.style;direction=delta<0 ? "previous" : "next";
+            from=info.title};
+    };
+
+    previous=function(value){
+        return adjacent(value,-1);
+    };
+
+    next=function(value){
+        return adjacent(value,1);
+    };
+
+    var itemTitle=function(item){
+        if(type(item)=="string")return item;
+        if(type(item)!="table")return null;
+        for(_,name in ["title","series_title","seriesTitle","name"]){
+            var value=item[[name]];
+            if(type(value)=="string" && #..string.trim(value))return value;
+        }
+    };
+
+    var itemIdentity=function(item,info,index){
+        if(type(item)=="table"){
+            for(_,name in ["id","seriesId","series_id","series_id_str"]){
+                var value=item[[name]];
+                if(type(value)=="number")value=tostring(value);
+                if(type(value)=="string" && #value)return name++":"++value;
+            }
+        }
+        return "title:"++info.title++":"++tostring(index);
+    };
+
+    // Match already fetched search cards by the normalized base title. The
+    // source card is kept intact under item; the derived record is separate.
+    related=function(seed,rows,options){
+        var seedInfo;
+        if(type(seed)=="table"){
+            if(seed.baseTitle && seed.key)seedInfo=seed;
+            else seedInfo=parse(itemTitle(seed));
+        } else seedInfo=parse(seed);
+        if(!seedInfo)return null,"INVALID_TITLE";
+        if(type(rows)!="table" || !..table.isArrayLike(rows))return null,"INVALID_ITEMS";
+        if(type(options)!="table")options={};
+
+        var items=[],seen={};
+        for(index,item in rows){
+            var title=itemTitle(item);
+            var info=parse(title);
+            if(!info || info.key!==seedInfo.key)continue;
+            var identity=itemIdentity(item,info,index);
+            if(seen[identity])continue;
+            seen[identity]=true;
+            var sortSeason=info.season;
+            if(sortSeason===null)sortSeason=0;
+            ..table.push(items,{id=identity;title=info.title;season=info.season;style=info.style;
+                isCurrent=info.title===seedInfo.title;analysis=info;item=item;
+                sourceIndex=index;sortSeason=sortSeason});
+        }
+        if(options.sort!==false)
+            ..table.sort(items,lambda(next) owner.sortSeason<next.sortSeason
+                || (owner.sortSeason==next.sortSeason && owner.sourceIndex<next.sourceIndex));
+
+        var previousSeason, nextSeason;
+        if(seedInfo.season!==null){
+            previousSeason=previous(seedInfo);
+            nextSeason=next(seedInfo);
+        }
+        return {seed=seedInfo;baseTitle=seedInfo.baseTitle;searchQuery=seedInfo.query;key=seedInfo.key;
+            items=items;count=#items;previous=previousSeason;next=nextSeason};
+    };
+
+    // False means this season has multiple candidates; null means it is missing.
+    var indexSeasons=function(seed,rows){
+        var sid=seed[["id"]];
+        if(type(sid)!=="string" || !#sid)return null,"INVALID_SERIES_ID";
+        if(!..table.isArrayLike(rows))return null,"INVALID_ITEMS";
+        var group,err=related(seed.title,..table.append([seed],rows));
+        if(!group)return null,err;
+
+        var current,base;
+        var items=[],bySeason={},baseCount=0,numbered=false;
+        for(_,match in group.items){
+            var id=match.item[["id"]];
+            if(type(id)!=="string" || !#id)continue;
+            var row={card=match.item;season=match.season};
+            ..table.push(items,row);
+            if(id===sid)current=row;
+            var n=row.season;
+            if(n===null){base=row;baseCount++;}
+            else {
+                numbered=true;
+                if(bySeason[n]===null)bySeason[n]=id;
+                else bySeason[n]=false; // conflicting IDs: leave both in the collection, not in a shortcut
+            }
+        }
+        if(numbered && bySeason[1]===null){
+            if(baseCount===1){base.season=1;bySeason[1]=base.card.id;}
+            elseif(baseCount>1)bySeason[1]=false;
+        }
+        return {items=items;group=group;bySeason=bySeason;numbered=numbered;current=current};
+    };
+
+    // Resolve IDs only from real cards, with a unique unnumbered base as season one.
+    resolve=function(seed,rows){
+        var index,err=indexSeasons(seed,rows);if(!index)return null,err;
+        if(!index.current || !index.numbered || #index.items<2)return {items=[]};
+        var n=index.current.season,known=index.bySeason;
+        return {items=index.items;previousId=n && (known[n-1]:null);nextId=n && (known[n+1]:null)};
+    };
+
+    // Build search terms, never IDs. Use up to two observed spellings: the
+    // selected title's template, then nearby seasons. A bare title has no template.
+    probe=function(seed,rows,includeGaps,eligible){
+        var index=indexSeasons(seed,rows),n=index[["current"]][["season"]];if(!n)return;
+        var known=index.bySeason,group=index.group;
+        if(!includeGaps && known[n+1]!==null)return {nextId=known[n+1]};
+        var forSeason=function(season){
+            if(season<1 || season>maxSeason || known[season]!==null)return;
+            var primary=format(group.seed,season);
+            if(primary && eligible(primary,season))return {query=primary;season=season};
+            var closest,second,dist,secondDist=null,null,maxSeason+1,maxSeason+1;
+            for(_,m in group.items){
+                if(!m.season)continue;
+                var q=format(m.analysis,season);
+                if(!q || q===primary)continue;
+                var d=..math.abs(m.season-season);
+                if(q===closest){if(d<dist)dist=d;continue;}
+                if(d<dist){second,secondDist=closest,dist;closest,dist=q,d;}
+                elseif(d<secondDist){second,secondDist=q,d;}
+            }
+            if(closest && eligible(closest,season))return {query=closest;season=season};
+            if(!primary && second && eligible(second,season))return {query=second;season=season};
+        };
+        var request=forSeason(n+1);if(request || !includeGaps)return request;
+        request=forSeason(n-1);if(request)return request;
+        // Only fill holes below an actually observed upper bound. Do not keep
+        // counting up beyond the known series; only the current neighbor can do that.
+        var last=n,anchored=false;
+        for(s,id in known){
+            if(s!==n)anchored=true;
+            if(s>last)last=s;
+        }
+        if(!anchored)return;
+        for(distance=2;..math.max(n-1,last-n)){
+            request=forSeason(n-distance);if(request)return request;
+            if(n+distance<last){request=forSeason(n+distance);if(request)return request;}
+        }
+    };
+}
+
+/*****intellisense()
+hongguo.discovery.relatedSeries.parse(title) = 分析剧名尾部的季/部格式；返回 baseTitle、season、style、query 等字段
+hongguo.discovery.relatedSeries.baseTitle(title) = 去除可识别的季/部尾部，返回用于搜索的共同前缀
+hongguo.discovery.relatedSeries.searchQuery(title) = 返回相关剧集搜索词（当前为去尾部后的 baseTitle）
+hongguo.discovery.relatedSeries.format(titleOrAnalysis,season) = 按原剧名格式生成指定季/部标题
+hongguo.discovery.relatedSeries.previous(titleOrAnalysis) = 生成上一季/部候选；未知季数返回 null,"SEASON_UNKNOWN"
+hongguo.discovery.relatedSeries.next(titleOrAnalysis) = 生成下一季/部候选；未知季数返回 null,"SEASON_UNKNOWN"
+hongguo.discovery.relatedSeries.related(seed,rows,options) = 按共同 baseTitle 收集搜索结果；保留原卡片并按季数排序
+hongguo.discovery.relatedSeries.resolve(seed,rows) = 从已查到的 {id;title} 卡片解析合集和确切相邻季 ID；不推测缺失剧目
+hongguo.discovery.relatedSeries.probe(seed,rows,includeGaps,eligible) = 从已观察到的命名方式选择待查剧名 `{query;season}`；单查下一季时若已经有答案则返回 `{nextId}`
+end intellisense*****/

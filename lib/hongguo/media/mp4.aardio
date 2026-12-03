@@ -1,0 +1,736 @@
+/*
+本文件是可独立复用的 MP4/CENC 模块，任选 The Unlicense 或《aardio 开源代码许可证》。
+单独使用本文件不需要红果服务或 libmpv；依赖 av.cenc，按其自身许可使用。
+*/
+
+import av.cenc;
+
+namespace hongguo.media.mp4 {
+
+    var readU16 = function(data, offset){
+        return data[offset+1] * 0x100 + data[offset+2];
+    };
+
+    var readU32 = function(data, offset){
+        return data[offset+1] * 0x1000000
+            + data[offset+2] * 0x10000
+            + data[offset+3] * 0x100
+            + data[offset+4];
+    };
+
+    var writeU32 = function(value){
+        return ..string.pack([
+            ..math.floor(value/0x1000000)%256;
+            ..math.floor(value/0x10000)%256;
+            ..math.floor(value/0x100)%256;
+            value%256
+        ]);
+    };
+
+    var isContainer = function(boxType){
+        return boxType == "moov" || boxType == "trak" || boxType == "mdia"
+            || boxType == "minf" || boxType == "stbl" || boxType == "edts"
+            || boxType == "dinf" || boxType == "udta";
+    };
+
+    // Parse ISO BMFF boxes. Offsets are zero-based byte offsets; end is exclusive.
+    // The first version deliberately rejects extended-size boxes instead of guessing.
+    parseBoxes = function(data, start, end, depth){
+        if(start === null) start = 0;
+        if(end === null) end = #data;
+        if(depth === null) depth = 0;
+        if(start < 0 || end < start || end > #data) return null, "Invalid MP4 parse range";
+        if(depth > 32) return null, "MP4 box nesting exceeds limit";
+
+        var boxes = [];
+        var offset = start;
+        while(offset + 8 <= end){
+            var size = readU32(data,offset);
+            var boxType = ..string.slice(data,offset+5,offset+8);
+            var headerSize = 8;
+
+            if(size == 1) return null, "Extended MP4 box sizes are not supported yet";
+            if(size == 0) size = end - offset;
+            if(size < headerSize || offset + size > end) return null, "Invalid MP4 box size";
+
+            var children;
+            if(isContainer(boxType)){
+                var err;
+                children,err = parseBoxes(data,offset+headerSize,offset+size,depth+1);
+                if(!children) return null,err;
+            }
+
+            ..table.push(boxes,{
+                type = boxType;
+                offset = offset;
+                size = size;
+                headerSize = headerSize;
+                children = children;
+            });
+            offset += size;
+        }
+
+        if(offset != end) return null, "Truncated MP4 box";
+        return boxes;
+    };
+
+    topBoxes = function(data){
+        return parseBoxes(data,0,#data,0);
+    };
+
+    var directChild = function(parent, boxType){
+        if(!parent || !parent.children) return null;
+        for(i=1,#parent.children){
+            if(parent.children[i].type == boxType) return parent.children[i];
+        }
+        return null;
+    };
+
+    var topChild = function(boxes, boxType){
+        if(!boxes) return null;
+        for(i=1,#boxes){
+            if(boxes[i].type == boxType) return boxes[i];
+        }
+        return null;
+    };
+
+    // A moov rewrite shifts chunk offsets only when moov precedes mdat. A
+    // mixed layout would need per-mdat deltas, so reject it explicitly.
+    var mediaOffsetDelta = function(boxes,moov,delta){
+        if(!delta) return 0;
+        var hasBefore = false;
+        var hasAfter = false;
+        for(i=1,#boxes){
+            if(boxes[i].type == "mdat"){
+                if(boxes[i].offset < moov.offset) hasBefore = true;
+                else hasAfter = true;
+            }
+        }
+        if(hasBefore && hasAfter){
+            return null, "MP4 has mdat boxes on both sides of moov";
+        }
+        return hasAfter ? delta : 0;
+    };
+
+    var fullBoxHeader = function(data, box){
+        var pos = box.offset + box.headerSize;
+        var end = box.offset + box.size;
+        if(pos + 4 > end) return null, "Truncated MP4 full box";
+        return {
+            version = data[pos+1];
+            flags = data[pos+2] * 0x10000 + data[pos+3] * 0x100 + data[pos+4];
+            pos = pos + 4;
+            end = end
+        };
+    };
+
+    var parseStsz = function(data, box){
+        var full,err = fullBoxHeader(data,box);
+        if(!full) return null,err;
+        if(full.pos + 8 > full.end) return null, "Truncated stsz box";
+
+        var fixedSize = readU32(data,full.pos);
+        var count = readU32(data,full.pos+4);
+        if(count > 250000) return null, "MP4 sample count exceeds limit";
+        var sizes = [];
+        var pos = full.pos + 8;
+        if(fixedSize){
+            for(i=1,count) ..table.push(sizes,fixedSize);
+        }
+        else{
+            if(pos + count * 4 > full.end) return null, "Truncated stsz sample table";
+            for(i=1,count){
+                ..table.push(sizes,readU32(data,pos));
+                pos += 4;
+            }
+        }
+        if(pos != full.end) return null, "Unexpected stsz payload";
+        return {sampleSize=fixedSize;sampleCount=count;sizes=sizes};
+    };
+
+    var parseStsc = function(data, box){
+        var full,err = fullBoxHeader(data,box);
+        if(!full) return null,err;
+        if(full.pos + 4 > full.end) return null, "Truncated stsc box";
+
+        var count = readU32(data,full.pos);
+        var pos = full.pos + 4;
+        var entries = [];
+        if(pos + count * 12 > full.end) return null, "Truncated stsc entries";
+        for(i=1,count){
+            var entry = {
+                firstChunk = readU32(data,pos);
+                samplesPerChunk = readU32(data,pos+4);
+                sampleDescriptionIndex = readU32(data,pos+8)
+            };
+            if(entry.firstChunk < 1 || entry.samplesPerChunk < 1){
+                return null, "Invalid stsc entry";
+            }
+            if(#entries && entry.firstChunk <= entries[#entries].firstChunk){
+                return null, "stsc entries are not ordered";
+            }
+            ..table.push(entries,entry);
+            pos += 12;
+        }
+        if(pos != full.end || !#entries) return null, "Invalid stsc box";
+        return entries;
+    };
+
+    var parseStco = function(data, box){
+        var full,err = fullBoxHeader(data,box);
+        if(!full) return null,err;
+        if(full.pos + 4 > full.end) return null, "Truncated stco box";
+
+        var count = readU32(data,full.pos);
+        var pos = full.pos + 4;
+        if(pos + count * 4 != full.end) return null, "Invalid stco payload";
+        var offsets = [];
+        for(i=1,count){
+            ..table.push(offsets,readU32(data,pos));
+            pos += 4;
+        }
+        return offsets;
+    };
+
+    var parseSenc = function(data, box){
+        var full,err = fullBoxHeader(data,box);
+        if(!full) return null,err;
+        if(full.pos + 4 > full.end) return null, "Truncated senc box";
+
+        var count = readU32(data,full.pos);
+        var pos = full.pos + 4;
+        var samples = [];
+        var useSubsamples = (full.flags & 2) != 0;
+        for(i=1,count){
+            if(pos + 8 > full.end) return null, "Truncated senc IV";
+            var sample = {iv=..string.slice(data,pos+1,pos+8)};
+            pos += 8;
+            if(useSubsamples){
+                if(pos + 2 > full.end) return null, "Truncated senc subsample count";
+                var subCount = readU16(data,pos);
+                pos += 2;
+                var subsamples = [];
+                for(j=1,subCount){
+                    if(pos + 6 > full.end) return null, "Truncated senc subsample";
+                    ..table.push(subsamples,{
+                        clearSize=readU16(data,pos);
+                        encryptedSize=readU32(data,pos+2)
+                    });
+                    pos += 6;
+                }
+                sample.subsamples = subsamples;
+            }
+            ..table.push(samples,sample);
+        }
+        if(pos != full.end) return null, "Unexpected senc payload";
+        return {flags=full.flags;samples=samples};
+    };
+
+    // Build a classic (non-fragmented) MP4 sample index from one trak.
+    // Supported first slice: stsz + stsc + stco + in-stbl senc, 8-byte IV.
+    var indexMoov = function(data,moov,fileSize,trackIndex){
+        // Table positions belong to data; stco entries belong to the original file.
+        var tracks = [];
+        for(i=1,#moov.children){
+            if(moov.children[i].type == "trak") ..table.push(tracks,moov.children[i]);
+        }
+        if(trackIndex < 1 || trackIndex > #tracks) return null, "MP4 track index is out of range";
+
+        var trak = tracks[trackIndex];
+        var mdia = directChild(trak,"mdia");
+        var minf = directChild(mdia,"minf");
+        var stbl = directChild(minf,"stbl");
+        if(!stbl) return null, "MP4 sample table is missing";
+
+        var stsz = directChild(stbl,"stsz");
+        var stsc = directChild(stbl,"stsc");
+        var stco = directChild(stbl,"stco");
+        var senc = directChild(stbl,"senc");
+        if(!stsz || !stsc || !stco || !senc){
+            if(directChild(stbl,"co64")) return null, "co64 sample offsets are not supported yet";
+            return null, "MP4 CENC sample table is incomplete";
+        }
+
+        var sizes,err = parseStsz(data,stsz);
+        if(!sizes) return null,err;
+        var chunkMap,err = parseStsc(data,stsc);
+        if(!chunkMap) return null,err;
+        var chunkOffsets,err = parseStco(data,stco);
+        if(!chunkOffsets) return null,err;
+        var sencData,err = parseSenc(data,senc);
+        if(!sencData) return null,err;
+        if(sencData.samples && #sencData.samples != sizes.sampleCount){
+            return null, "senc sample count does not match stsz";
+        }
+
+        var samples = [];
+        var sampleNo = 1;
+        for(chunkNo=1,#chunkOffsets){
+            var mapEntry;
+            for(mapNo=1,#chunkMap){
+                var candidate = chunkMap[mapNo];
+                var next = chunkMap[mapNo+1];
+                if(chunkNo >= candidate.firstChunk && (!next || chunkNo < next.firstChunk)){
+                    mapEntry = candidate;
+                    break;
+                }
+            }
+            if(!mapEntry) return null, "stsc has no mapping for chunk";
+
+            var offset = chunkOffsets[chunkNo];
+            for(inChunk=1,mapEntry.samplesPerChunk){
+                if(sampleNo > sizes.sampleCount) return null, "stsc has too many samples";
+                var sampleSize = sizes.sizes[sampleNo];
+                if(offset < 0 || offset + sampleSize > fileSize){
+                    return null, "MP4 sample range is outside file";
+                }
+                ..table.push(samples,{
+                    index=sampleNo;
+                    offset=offset;
+                    size=sampleSize;
+                    iv=sencData.samples[sampleNo].iv;
+                    subsamples=sencData.samples[sampleNo].subsamples
+                });
+                offset += sampleSize;
+                sampleNo += 1;
+            }
+        }
+        if(sampleNo != sizes.sampleCount + 1) return null, "stsc does not cover all samples";
+
+        return {
+            trackIndex=trackIndex;
+            sampleCount=#samples;
+            samples=samples;
+            sencFlags=sencData.flags
+        };
+    };
+
+    // Narrow dual-track contract observed in the native 1080p source:
+    // one encv + one enca, same default KID, cenc AES-CTR, 8-byte per-sample IV.
+    // No mixed clear/encrypted tracks, per-description keys, cbcs or key rotation.
+    var validateTrackPair = function(data,moov){
+        var kinds={},kid;
+        for(_,trak in moov.children){
+            if(trak.type != "trak") continue;
+            var stbl=directChild(directChild(directChild(trak,"mdia"),"minf"),"stbl");
+            var stsd=directChild(stbl,"stsd"),senc=directChild(stbl,"senc");
+            if(!stsd || !senc) return null,"Dual-track CENC requires protected sample tables";
+            var sh,e=fullBoxHeader(data,senc);if(!sh)return null,e;
+            if(sh.version || (sh.flags & ~2))return null,"Unsupported dual-track senc flags";
+            var full;full,e=fullBoxHeader(data,stsd);if(!full)return null,e;
+            if(full.pos+12>full.end || readU32(data,full.pos)!=1)return null,"Dual-track requires one sample description";
+            var pos=full.pos+4,n=readU32(data,pos),kind=..string.slice(data,pos+5,pos+8);
+            if(kind!="encv" && kind!="enca")return null,"Dual-track requires encv and enca";
+            if(kinds[kind])return null,"Dual-track requires one video and one audio";
+            kinds[kind]=true;
+            var fixed=kind=="encv"?78:28;
+            if(n<8+fixed || pos+n!=full.end)return null,"Invalid dual-track sample entry";
+            var children;children,e=parseBoxes(data,pos+8+fixed,pos+n);if(!children)return null,e;
+            var sinf=topChild(children,"sinf");if(!sinf)return null,"Dual-track sinf missing";
+            children,e=parseBoxes(data,sinf.offset+8,sinf.offset+sinf.size);if(!children)return null,e;
+            var schm=topChild(children,"schm"),schi=topChild(children,"schi");
+            if(!schm || schm.size<20 || ..string.slice(data,schm.offset+13,schm.offset+16)!="cenc" || !schi)return null,"Unsupported dual-track protection";
+            children,e=parseBoxes(data,schi.offset+8,schi.offset+schi.size);if(!children)return null,e;
+            var tenc=topChild(children,"tenc");
+            if(!tenc || tenc.size!=32 || ..string.hex(..string.slice(data,tenc.offset+9,tenc.offset+16))!=="0000000000000108")return null,"Dual-track requires default 8-byte IV CENC";
+            var nextKid=..string.slice(data,tenc.offset+17,tenc.offset+32);
+            if(kid!==null && nextKid!==kid)return null,"Multiple CENC keys are not supported";
+            kid=nextKid;
+            var sgpd=directChild(stbl,"sgpd");
+            if(sgpd && sgpd.size>=16 && ..string.slice(data,sgpd.offset+13,sgpd.offset+16)=="seig")return null,"CENC key rotation is not supported";
+            var stsc=directChild(stbl,"stsc");if(!stsc)return null,"stsc missing";
+            var maps;maps,e=parseStsc(data,stsc);if(!maps)return null,e;
+            for(_,entry in maps)if(entry.sampleDescriptionIndex!=1)return null,"Multiple sample descriptions are not supported";
+        }
+        return kinds.encv && kinds.enca;
+    };
+
+    buildSampleIndex = function(data,trackIndex=1){
+        var boxes,err = topBoxes(data);
+        if(!boxes) return null,err;
+        var moov = topChild(boxes,"moov");
+        if(!moov) return null, "MP4 moov box is missing";
+        return indexMoov(data,moov,#data,trackIndex);
+    };
+
+    // These two functions refer to each other through stsd rewriting, so
+    // declare the bindings before either implementation is assigned.
+    var serializeBox,serializeBoxes;
+
+    // Rewrite protected sample entries in stsd: encv/enca -> the original
+    // format from sinf/frma, while dropping the protection sinf box. The fixed
+    // visual/audio sample-entry header is retained byte-for-byte.
+    var rewriteStsd = function(data,box,removeTypes){
+        var full,err = fullBoxHeader(data,box);
+        if(!full) return null,err;
+        if(full.pos + 4 > full.end) return null, "Truncated stsd box";
+
+        var entryCount = readU32(data,full.pos);
+        var pos = full.pos + 4;
+        var entries = "";
+        for(entryNo=1,entryCount){
+            if(pos + 8 > full.end) return null, "Truncated stsd sample entry";
+            var entrySize = readU32(data,pos);
+            var entryType = ..string.slice(data,pos+5,pos+8);
+            if(entrySize < 8 || pos + entrySize > full.end){
+                return null, "Invalid stsd sample entry size";
+            }
+
+            if(entryType != "encv" && entryType != "enca"){
+                entries ++= ..string.slice(data,pos+1,pos+entrySize);
+            }
+            else{
+                var fixedSize = entryType == "encv" ? 78 : 28;
+                if(pos + 8 + fixedSize > pos + entrySize){
+                    return null, "Truncated protected sample entry";
+                }
+                var children,childErr = parseBoxes(data,
+                    pos+8+fixedSize,pos+entrySize,0);
+                if(!children) return null,childErr;
+
+                var sinf;
+                for(childNo=1,#children){
+                    if(children[childNo].type == "sinf"){
+                        sinf = children[childNo];
+                        break;
+                    }
+                }
+                if(!sinf) return null, "Protected sample entry has no sinf";
+
+                var sinfChildren,sinfErr = parseBoxes(data,
+                    sinf.offset+sinf.headerSize,sinf.offset+sinf.size,0);
+                if(!sinfChildren) return null,sinfErr;
+                var frma;
+                for(childNo=1,#sinfChildren){
+                    if(sinfChildren[childNo].type == "frma"){
+                        frma = sinfChildren[childNo];
+                        break;
+                    }
+                }
+                if(!frma || frma.size != frma.headerSize + 4){
+                    return null, "Protected sample entry has no valid frma";
+                }
+                var originalType = ..string.slice(data,
+                    frma.offset+frma.headerSize+1,
+                    frma.offset+frma.headerSize+4);
+                if(#originalType != 4){
+                    return null, "Invalid original sample entry type";
+                }
+
+                var fixed = ..raw.buffer(..string.slice(data,
+                    pos+1,pos+8+fixedSize));
+                ..raw.copy2(fixed,4,originalType,0,4);
+                var childData,childErr = serializeBoxes(data,children,
+                    {sinf=true},0);
+                if(childData === null) return null,childErr;
+                var newSize = #fixed + #childData;
+                entries ++= writeU32(newSize)
+                    ++ ..string.slice(..raw.tostring(fixed,1,#fixed),5,#fixed)
+                    ++ childData;
+            }
+            pos += entrySize;
+        }
+        if(pos != full.end) return null, "Unexpected stsd payload";
+
+        var prefix = ..raw.buffer(..string.slice(data,
+            box.offset+1,full.pos+4));
+        ..raw.copy2(prefix,0,writeU32(#prefix+#entries),0,4);
+        return ..raw.tostring(prefix,1,#prefix) ++ entries;
+    };
+
+    serializeBox = function(data, box, removeTypes, offsetDelta){
+        if(offsetDelta === null) offsetDelta = 0;
+        if(removeTypes[box.type]) return "";
+        if(box.type == "stsd") return rewriteStsd(data,box,removeTypes);
+        if(box.children){
+            var payload = "";
+            for(i=1,#box.children){
+                var child,childErr = serializeBox(data,box.children[i],removeTypes,offsetDelta);
+                if(child === null) return null,childErr;
+                payload ++= child;
+            }
+            return writeU32(8+#payload) ++ box.type ++ payload;
+        }
+
+        var output = ..raw.buffer(..string.slice(data,box.offset+1,box.offset+box.size));
+        if(box.type == "stco" && offsetDelta){
+            var full,err = fullBoxHeader(data,box);
+            if(!full) return null,err;
+            var count = readU32(data,full.pos);
+            var pos = full.pos + 4;
+            if(pos + count * 4 != full.end) return null, "Invalid stco payload";
+            for(i=1,count){
+                var newOffset = readU32(data,pos) - offsetDelta;
+                if(newOffset < 0) return null, "stco offset became negative after rewrite";
+                ..raw.copy2(output,pos-box.offset,writeU32(newOffset),0,4);
+                pos += 4;
+            }
+        }
+        return ..raw.tostring(output,1,#output);
+    };
+
+    serializeBoxes = function(data, boxes, removeTypes, offsetDelta){
+        if(offsetDelta === null) offsetDelta = 0;
+        var output = "";
+        for(i=1,#boxes){
+            var boxData,boxErr = serializeBox(data,boxes[i],removeTypes,offsetDelta);
+            if(boxData === null) return null,boxErr;
+            output ++= boxData;
+        }
+        return output;
+    };
+
+    // Decrypt in-place-by-copy and remove auxiliary CENC boxes from the moov tree.
+    // This is the whole-buffer reference for the supported single-track layout.
+    clearCenc = function(data, index, key){
+        var clear,err = ..av.cenc.decryptSamples(data,index,key);
+        if(!clear) return null,err;
+        var boxes,err = topBoxes(clear);
+        if(!boxes) return null,err;
+        var removeTypes = {senc=true;saiz=true;saio=true};
+        var moov = topChild(boxes,"moov");
+        if(!moov) return null, "MP4 moov box is missing";
+        var rewrittenMoov,err = serializeBox(clear,moov,removeTypes,0);
+        if(!rewrittenMoov) return null,err;
+        var offsetDelta = moov.size - #rewrittenMoov;
+        var mediaDelta,deltaErr = mediaOffsetDelta(boxes,moov,offsetDelta);
+        if(mediaDelta === null) return null,deltaErr;
+        var serialized,serializeErr = serializeBoxes(clear,boxes,removeTypes,mediaDelta);
+        if(serialized === null) return null,serializeErr;
+        return ..raw.buffer(serialized);
+    };
+
+    // Create a lazy clear-text representation. The MP4 headers are rewritten
+    // once, while mdat payload bytes are decrypted only when read(). This is
+    // the bridge between CENC sample indexing and an HTTP Range proxy; it does
+    // not allocate a second full clear-text media file.
+    var makePlan = function(sourceSize,boxes,fileMoov,data,moov,index){
+        if(index === null || index.samples === null){
+            return null, "CENC sample index is required";
+        }
+
+        var removeTypes = {senc=true;saiz=true;saio=true};
+        var rewrittenMoov,err = serializeBox(data,moov,removeTypes,0);
+        if(!rewrittenMoov) return null,err;
+        var offsetDelta = moov.size - #rewrittenMoov;
+        var mediaDelta,deltaErr = mediaOffsetDelta(boxes,fileMoov,offsetDelta);
+        if(mediaDelta === null) return null,deltaErr;
+        var clearMoov,err = serializeBox(data,moov,removeTypes,mediaDelta);
+        if(!clearMoov) return null,err;
+
+        var segments = [];
+        var outputOffset = 0;
+        for(boxIndex=1,#boxes){
+            var box = boxes[boxIndex];
+            var segment = {
+                type=box.type;
+                outputOffset=outputOffset;
+                sourceOffset=box.offset;
+                size=box.size
+            };
+            if(box.type == "moov"){
+                segment.data = clearMoov;
+                segment.size = #clearMoov;
+            }
+            ..table.push(segments,segment);
+            outputOffset += segment.size;
+        }
+
+        return {size=outputOffset;sourceSize=sourceSize;segments=segments;index=index;offsetDelta=mediaDelta};
+    };
+
+    // Trusted, read-only plan produced for this exact immutable representation.
+    // Unlike a view, a plan has no closures, HTTP handles or content key.
+    bindCencPlan = function(plan,source,key){
+        if(!plan || !plan.index || !plan.segments || !source || type(source.read) != "function" || source.size !== plan.sourceSize) return null,"MP4 plan/source mismatch";
+        if(!type.isString(key) || #key != 16) return null,"CENC key must be 16 bytes";
+        if(plan.representationId !== source.representationId) return null,"MP4 source identity changed";
+        var totalSize,segments,index=plan.size,plan.segments,plan.index;
+        var read = function(start,length){
+            if(start === null) start = 0;
+            if(start < 0 || start > totalSize) return null, "Media read start is invalid";
+            if(length === null) length = totalSize - start;
+            if(length < 0 || start + length > totalSize){
+                return null, "Media read range is invalid";
+            }
+            if(!length) return ""; // A successful empty read is not null.
+
+            var output = ..raw.buffer(length);
+            var requestEnd = start + length;
+            for(segmentIndex=1,#segments){
+                var segment = segments[segmentIndex];
+                var segmentEnd = segment.outputOffset + segment.size;
+                if(segmentEnd <= start || segment.outputOffset >= requestEnd) continue;
+
+                var partStart = ..math.max(start,segment.outputOffset);
+                var partEnd = ..math.min(requestEnd,segmentEnd);
+                var partLength = partEnd - partStart;
+                var segmentOffset = partStart - segment.outputOffset;
+                var destinationOffset = partStart - start;
+                var sourcePart,sourceErr;
+
+                if(segment.type == "moov"){
+                    sourcePart = ..raw.slice(segment.data,segmentOffset+1,
+                        segmentOffset+partLength);
+                }
+                else{
+                    sourcePart,sourceErr = source.read(segment.sourceOffset+segmentOffset,partLength);
+                }
+                if(!sourcePart || #sourcePart != partLength){
+                    return null,sourceErr : "Media source range is truncated";
+                }
+                ..raw.copy2(output,destinationOffset,sourcePart,0,partLength);
+
+                if(segment.type == "mdat"){
+                    // The output mdat has the same internal layout as the
+                    // source mdat. Only its absolute position may shift when
+                    // the preceding moov shrinks.
+                    var sourceStart = segment.sourceOffset + segmentOffset;
+                    var sourceEnd = sourceStart + partLength;
+                    for(sampleIndex=1,#index.samples){
+                        var sample = index.samples[sampleIndex];
+                        var sampleEnd = sample.offset + sample.size;
+                        var overlapStart = ..math.max(sourceStart,sample.offset);
+                        var overlapEnd = ..math.min(sourceEnd,sampleEnd);
+                        if(overlapEnd > overlapStart){
+                            var overlapLength = overlapEnd - overlapStart;
+                            var decoded,decodeErr =
+                                ..av.cenc.decryptSampleRange(
+                                    sourcePart,sample,key,overlapStart-sample.offset,
+                                    overlapLength,sourceStart);
+                            if(!decoded) return null,decodeErr;
+                            ..raw.copy2(output,
+                                destinationOffset + overlapStart-sourceStart,
+                                decoded,0,overlapLength);
+                        }
+                    }
+                }
+            }
+            return output;
+        };
+
+        return {
+            size=totalSize;
+            index=index;
+            offsetDelta=plan.offsetDelta;
+            segments=segments;
+            read=read
+        };
+    };
+
+    createCencView = function(data,index,key,originSource){
+        var boxes,err = topBoxes(data);
+        if(!boxes) return null,err;
+        var moov = topChild(boxes,"moov");
+        if(!moov) return null,"MP4 moov box is missing";
+        if(!originSource) originSource = {read=function(start,n){return ..raw.slice(data,start+1,start+n);}};
+        if(type(originSource.read) != "function") return null,"Invalid media source";
+        var sourceSize = #data;
+        var plan,planErr = makePlan(sourceSize,boxes,moov,data,moov,index);
+        if(!plan) return null,planErr;
+        // The original optional read callback did not require a size field.
+        return bindCencPlan(plan,{size=sourceSize;read=function(pos,n){return originSource.read(pos,n);}},key);
+    };
+
+    var readExact = function(source,offset,n){
+        var bytes,err = source.read(offset,n);
+        if(!type.isString(bytes) || #bytes != n) return null,err : "Short MP4 source read";
+        return bytes;
+    };
+
+    // Only scan 8-byte headers. All unneeded payloads, including ftyp/free,
+    // are skipped. Keep file offsets separate from the moov-local parse tree.
+    planCencSource = function(source){
+        if(type(source) != "table" || type(source.read) != "function") return null,"Invalid MP4 source";
+        var fileSize = source.size;
+        if(type(fileSize) != "number" || fileSize < 8 || fileSize > 9007199254740991 || fileSize%1 != 0) return null,"Invalid MP4 source size";
+        var boxes=[],mdats=[],fileMoov,moovHeader;
+        var pos = 0;
+        while(pos < fileSize){
+            if(#boxes >= 4096) return null,"Too many top-level MP4 boxes";
+            if(fileSize-pos < 8) return null,"Truncated MP4 box header";
+            var header,err = readExact(source,pos,8);
+            if(!header) return null,err;
+            var n = readU32(header,0);
+            var tag = ..string.slice(header,5,8);
+            if(n == 1) return null,"Extended MP4 box sizes are not supported yet";
+            if(n == 0) n = fileSize-pos;
+            if(n < 8 || n > fileSize-pos) return null,"Invalid MP4 box size";
+            var box = {type=tag;offset=pos;size=n;headerSize=8};
+            if(tag == "moof") return null,"Fragmented MP4 is not supported";
+            if(tag == "moov"){
+                if(fileMoov) return null,"Duplicate MP4 moov";
+                if(n > 16*1024*1024) return null,"MP4 moov exceeds 16 MiB limit";
+                fileMoov,moovHeader = box,..string.slice(header,1,8);
+            }
+            if(tag == "mdat") ..table.push(mdats,box);
+            ..table.push(boxes,box);
+            pos += n;
+        }
+        if(!fileMoov || !#mdats) return null,"MP4 requires a moov and an mdat";
+        if(fileMoov.size == 8) return null,"Empty MP4 moov";
+        var payload,err = readExact(source,fileMoov.offset+8,fileMoov.size-8);
+        if(!payload) return null,err;
+        var data = moovHeader ++ ..string.slice(payload,1,#payload);
+        var tree,err = topBoxes(data);
+        if(!tree) return null,err;
+        var moov = tree[1];
+        if(directChild(moov,"mvex")) return null,"Fragmented MP4 is not supported";
+        var tracks=0;
+        for(i=1,#moov.children){ if(moov.children[i].type == "trak") tracks++; }
+        if(tracks<1 || tracks>2) return null,"MP4 source view supports one track or a CENC video/audio pair";
+        var index,err;
+        if(tracks==1){
+            index,err=indexMoov(data,moov,fileSize,1);
+            if(!index)return null,err;
+        }
+        else {
+            var valid;valid,err=validateTrackPair(data,moov);if(!valid)return null,err;
+            index={samples=[];sampleCount=0;trackCount=2;tracks=[]};
+            for(trackNo=1;2){
+                var track;track,err=indexMoov(data,moov,fileSize,trackNo);if(!track)return null,err;
+                for(i,s in track.samples){
+                    if(i>1 && s.offset<track.samples[i-1].offset+track.samples[i-1].size)return null,"Overlapping or unordered sample offsets";
+                    s.trackIndex=trackNo;
+                }
+                ..table.append(index.samples,track.samples);
+                ..table.push(index.tracks,{trackIndex=trackNo;sampleCount=track.sampleCount;sencFlags=track.sencFlags});
+            }
+            ..table.sort(index.samples,lambda(next) owner.offset<next.offset);
+            index.sampleCount=#index.samples;
+        }
+        // Never allow malformed stco/stsz to address headers, moov or padding.
+        var m=1;
+        for(i=1,#index.samples){
+            var s=index.samples[i];
+            if(i>1 && s.offset < index.samples[i-1].offset+index.samples[i-1].size) return null,"Overlapping or unordered sample offsets";
+            while(m <= #mdats && s.offset >= mdats[m].offset+mdats[m].size) m++;
+            if(m > #mdats || s.offset < mdats[m].offset+8 || s.offset+s.size > mdats[m].offset+mdats[m].size) return null,"Sample is outside mdat payload";
+        }
+        var plan,err=makePlan(fileSize,boxes,fileMoov,data,moov,index);
+        if(plan) plan.representationId=source.representationId;
+        return plan,err;
+    };
+
+    openCencSource = function(source,key){
+        if(!type.isString(key) || #key != 16) return null,"CENC key must be 16 bytes";
+        var plan,err=planCencSource(source);
+        if(!plan) return null,err;
+        return bindCencPlan(plan,source,key);
+    };
+}
+
+/**intellisense()
+hongguo.media.mp4 = Minimal ISO BMFF box parser and first-slice CENC sample indexer.\n
+end intellisense**/
+
+/**intellisense(hongguo.media.mp4)
+parseBoxes(.(data,start,end,depth) = Parse boxes with zero-based offsets and an exclusive end.\n
+topBoxes(.(data) = Parse top-level MP4 boxes.\n
+buildSampleIndex(.(data,trackIndex=1) = Build a classic MP4 CENC sample index from stsz/stsc/stco/senc.\n
+clearCenc(.(data,index,key) = Materialize a clear MP4 by decrypting samples, removing CENC boxes, and restoring encv/enca from sinf/frma.\n
+createCencView(.(data,index,key,source) = Create a lazy clear-text MP4 view; optional source.read(offset,length) supplies mdat bytes on demand.\n
+openCencSource(.(source,key) = Open classic MP4: one track or same-key CENC encv/enca pair with 8-byte IV. Initializes from box headers and moov, not mdat.\n
+planCencSource(.(source) = Build a serializable index and segment plan for one immutable representation.\n
+bindCencPlan(.(plan,source,key) = Attach a reader for the same representation and a caller-supplied key without reading or parsing metadata.\n
+end intellisense**/

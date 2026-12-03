@@ -1,0 +1,154 @@
+/*
+ SPDX-License-Identifier: Apache-2.0
+ Port of openhongguo sign/{medusa,medusa_v5,medusa_device}.go.
+ Modified 2026-11-26. Host-only wire data; never export signatures/device IDs to JS.
+*/
+import crypt;
+import JSON;
+import hongguo.protocol.openSign.f13;
+import hongguo.protocol.openSign.v5Cipher;
+namespace hongguo.protocol.openSign.medusa {
+    var p=..hongguo.protocol.openSign.bits;
+    var t=..hongguo.protocol.openSign.v5Tables;
+    var f13=..hongguo.protocol.openSign.f13;
+    var cipher=..hongguo.protocol.openSign.v5Cipher;
+    var md5=lambda(s) ..string.unhex(..crypt.md5(s));
+    var notSet="!notset!";
+    defaultEnv=function(launchMillis){
+        return {PID=4321;PPID=1234;LaunchMillis=launchMillis;
+            Clock18=766353820;Clock19=16;Clock20=-1072050540;Channel="xiaomi_8662_64";
+            UnH=2398682137;Sts=27;Fkd=1963693275;Pd=1442983616;
+            Lp="2|520830913092|521433182354|2078052786776|1081701896";
+            Fl="0|0|2523408538|2586339478|997724116|0|0|0|0|606600138";
+            Status=369};
+    };
+    /*
+    2026-12-03 upstream fix: these 8 bytes are x-medusa message field 10, and
+    their first two bytes are also x-gorgon bytes 4-5. A real-device layout
+    must report 0x0000 here; the old 0x04 0x05 risk bits make upstream answer
+    playback with HTTP 200 and an empty body. The emulator layout keeps 0x08,
+    and every branch still emits exactly 8 bytes.
+    */
+    flags=lambda(env) env.Device ? '\0\0\0\0\0\0\0\0' : '\x08\0\0\0\0\0\0\0';
+    deviceForFields=function(fields,deviceID){
+        if(!#fields.device_type) return null;
+        var h=..string.unhex(..crypt.sha256('medusa-device\0'++deviceID));
+        var pick=lambda(i,n) p.readLE(h,i*4)%n;
+        var f32=p.float32;
+        var storage=f32(f32(([106.83,108.57,229.36,233.91,487.62])[pick(0,5)+1])+f32(pick(1,400)/1000));
+        var memory=f32(f32(([5.37,7.42,11.18,15.07])[pick(2,4)+1])+f32(pick(3,90)/1000));
+        return {AppVersion=fields.version_name : "";Model=fields.device_type;Brand=fields.device_brand : "";
+            OSVersion=fields.os_version : "";InstallMillis=1795440816000-86400000-pick(4,20*86400000);
+            StorageGB=storage;StorageFreeGB=f32(storage*f32(0.25+f32(pick(5,500)/1000)));
+            MemoryGB=memory;MemoryFreeGB=f32(f32(0.35)+f32(pick(6,900)/1000))};
+    };
+    input=function(query,body,timestamp){
+        if(type(query)!="string" || (body!==null && !type.isString(body)) || !p.validU32(timestamp)) return null,"INVALID_SIGN_INPUT";
+        var q=p.sm3(query),b=..string.repeat(16,0);
+        if(body!==null) b=md5(body);
+        var digest,err,v=f13.digest(q,b,timestamp);
+        if(!digest) return null,err,v;
+        return {querySM3=q;bodyMD5=b;digest=digest;ts=timestamp;variant=v};
+    };
+    var deviceBlock=function(deviceID,env,nowMillis){
+        var d=env.Device;
+        if(!d){
+            var out=[p.sint(1,1),p.bytes(3,"8662"),p.bytes(4,deviceID)];
+            for(tag=5;40){
+                if(tag==5||tag==6||(tag>=11&&tag<=13)||tag==15||tag==22||(tag>=30&&tag<=37)) ..table.push(out,p.bytes(tag,notSet));
+                elseif((tag>=7&&tag<=10)||tag==14||(tag>=23&&tag<=25)||tag==27||tag==29||tag==38) ..table.push(out,p.sint(tag,-999999));
+                elseif(tag>=16&&tag<=21) ..table.push(out,p.float(tag,-999999));
+                elseif(tag==26||tag==28||tag==40) ..table.push(out,p.sint(tag,env.LaunchMillis));
+            }
+            return ..string.join(out);
+        }
+        var str=function(tag,s){ if(!#s) s=notSet; return p.bytes(tag,s); };
+        return ..string.join([
+            p.sint(1,1),p.bytes(3,"8662"),p.bytes(4,deviceID),p.bytes(5,notSet),p.bytes(6,"!noperm!"),
+            p.sint(7,-888888),p.sint(8,-888888),p.sint(9,2),p.sint(10,-888888),p.bytes(11,notSet),
+            p.bytes(12,"Asia/Shanghai,8"),p.bytes(13,"zh_CN"),p.sint(14,8),
+            p.float(16,d.StorageGB),p.float(17,d.StorageFreeGB),p.float(18,d.MemoryGB),p.float(19,d.MemoryFreeGB),
+            p.float(20,d.StorageGB*2),p.float(21,d.StorageFreeGB*2),str(22,d.OSVersion),p.sint(23,60),p.sint(24,10),
+            p.sint(25,d.InstallMillis),p.sint(26,env.LaunchMillis+540),p.sint(27,d.InstallMillis),p.sint(28,nowMillis),p.sint(29,1),
+            str(30,d.Model),str(31,d.Brand),p.bytes(32,notSet),p.bytes(33,notSet),p.bytes(34,notSet),str(35,d.Brand),p.bytes(36,notSet),
+            p.sint(38,3),p.sint(40,env.LaunchMillis)
+        ]);
+    };
+    var environment=function(ts,deviceID,env,rnd){
+        var first="",version=notSet;
+        if(env.Device){
+            first=p.sint(1,..math.max(1,ts-..math.floor(env.LaunchMillis/1000)));
+            if(#env.Device.AppVersion) version=env.Device.AppVersion;
+        }
+        return ..string.join([first,p.bytes(6,"v04.10.03.04-bugfix"),p.sint(7,env.PID),p.bytes(8,env.Channel),
+            p.bytes(12,deviceBlock(deviceID,env,ts*1000+rnd.Message%1000)),p.empty(13),p.bytes(14,version),p.sint(15,env.PPID),
+            p.sint(18,ts+env.Clock18),p.sint(19,ts+env.Clock19),p.sint(20,ts+env.Clock20)]);
+    };
+    message=function(input,deviceID,env,rnd,counter){
+        var appVersion="",count1=694367,count2=694367;
+        if(env.Device){ count1=counter; count2=5; appVersion=p.bytes(7,env.Device.AppVersion); }
+        var counters=p.sint(1,count1)++p.sint(2,count2)++p.sint(3,694367)++p.sint(5,694367);
+        var json=..string.format(`{"cmr":16777216,"cmr2":16777216,"un_h":%d,"vpn":0,"sts":%d,"kd":0,"fkd":%d,"pd":%d,"lp":%s,"fl":%s,"dyn":"","do":0,"tk":true}`,
+            env.UnH,env.Sts,env.Fkd,env.Pd,..JSON.stringify(env.Lp),..JSON.stringify(env.Fl));
+        return ..string.join([
+            p.bytes(1,t.playbackV5Magic),p.sint(2,5),p.sint(3,rnd.Message),p.bytes(4,"8662"),p.bytes(5,deviceID),
+            p.bytes(6,"646637794"),appVersion,p.bytes(8,"v04.10.03-ml-android"),p.sint(9,0x040a0300),p.bytes(10,flags(env)),
+            p.sint(12,input.ts),p.bytes(13,input.digest),p.bytes(14,..string.slice(input.querySM3,1,6)),p.bytes(15,counters),
+            p.sint(17,input.ts),p.bytes(20,"none"),p.sint(21,env.Status),p.bytes(23,environment(input.ts,deviceID,env,rnd)),p.bytes(24,json)
+        ]);
+    };
+    var xmxor=function(data,key){
+        var n=#data,out=..raw.buffer(#data);
+        for(i=0;n-1){
+            var at=(i*4)&28;
+            var d0,d1=key[at+1],key[at+2];
+            var d2=(((data[i+1]<<4)|(data[i+1]>>>4))+d0)&255;
+            d2=(~d2^d1)&255;
+            d2=((d2<<3)|(d2>>>5))&255;
+            d2=((d2+d1)&255)^d0;
+            out[n-i]=(~d2)&255;
+        }
+        var last=out[n]^out[n-1],first=out[1];
+        out[1]=((~last)+first)&255;
+        out[2]=((out[1]^out[n]^254)+out[2])&255;
+        var shifted=((out[2]<<3)|(out[2]>>>5))&255;
+        out[3]=(out[3]+(((last-first)&255)^(shifted^2)))&255;
+        for(i=0;n-5){
+            var sh=((out[i+3]<<3)|(out[i+3]>>>5))&255;
+            var temp=sh^out[i+2]^((i+3)&255);
+            out[i+4]=((~temp)+out[i+4])&255;
+        }
+        out[n]=out[n]^out[n-1];
+        var sum=0;
+        for(i=2;n) sum+=out[i];
+        out[1]=((out[1]^out[2])+sum)&255;
+        return ..raw.tostring(out);
+    };
+    seal=function(message,input,rnd,flags){
+        var signKey=t.playbackV5SignKey;
+        var hash=p.sm3(signKey++p.le32(rnd.Key)++signKey);
+        var d1=(rnd.Key>>>16)&255;
+        var seed=p.le32(p.u32(~((d1<<11|(rnd.Key>>>24))^(d1>>>5)^d1)));
+        var data=flags++xmxor(message,hash);
+        var transformed=..raw.buffer(#data);
+        for(i=0;#data-1) transformed[i+1]=data[#data-i]^seed[((~i)&3)+1];
+        var check=0x18000001|((input.querySM3[1]&63)<<14)|((input.digest[1]&63)<<8);
+        var packed='\xca'++p.le32(rnd.Packed)++p.le32(check)++..raw.tostring(transformed)++..string.pack((rnd.Key>>>16)&255,(rnd.Key>>>24)&255);
+        var encrypted=cipher.encrypt(packed,md5(..string.slice(signKey,1,16)),md5(..string.slice(signKey,17)),input.ts);
+        var prefix=p.xorBytes(p.le32(5)++t.playbackV5Magic,p.le32(input.ts));
+        return ..crypt.encodeBin(prefix++..string.pack(rnd.Key&255,(rnd.Key>>>8)&255,0,1)++encrypted);
+    };
+    assemble=function(input,deviceID,env,rnd,counter){
+        if(type(input)!="table"||#input.digest!=20||#input.querySM3!=32||!p.validU32(input.ts)
+            ||type(deviceID)!="string"||!#deviceID||type(env)!="table"||type(rnd)!="table"
+            ||!p.validU32(rnd.Message)||!p.validU32(rnd.Key)||!p.validU32(rnd.Packed)) return null,"INVALID_SIGN_INPUT";
+        if(env.Device && (type(counter)!="number"||counter<0||counter!=..math.floor(counter))) return null,"INVALID_SIGN_INPUT";
+        return seal(message(input,deviceID,env,rnd,counter),input,rnd,flags(env));
+    };
+}
+/**intellisense()
+hongguo.protocol.openSign.medusa.input(.(query,body,timestamp) = Hash exact wire bytes; unsupported branch returns null,error,variant. No networking.\n
+hongguo.protocol.openSign.medusa.assemble(.(input,deviceId,environment,random,counter) = Host-only x-medusa. Counter required for device layout; no hidden global mutation.\n
+hongguo.protocol.openSign.medusa.defaultEnv(.(launchMillis) = Upstream V5 environment defaults; not evidence of an actual Android device.\n
+hongguo.protocol.openSign.medusa.deviceForFields(.(fields,deviceId) = Stable upstream device layout from unencoded query fields.\n
+end intellisense**/

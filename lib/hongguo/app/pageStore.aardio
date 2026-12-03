@@ -1,0 +1,76 @@
+/* Bounded native-only pagination state. Never exports provider cursors. */
+import JSON;
+import crypt.random;
+import hongguo.app.policy;
+namespace hongguo.app.pageStore {
+    create=function(options){
+        if(options===null)options={};
+        if(type(options)!="table")return null,"INVALID_OPTIONS";
+        var limits={maxLists=8;maxPages=20;maxItems=500};
+        for(_,k in ["maxLists","maxPages","maxItems"]){
+            var v=options[k];if(v===null)continue;
+            var cap=2000;if(k=="maxLists")cap=32;elseif(k=="maxPages")cap=100;
+            if(type(v)!="number" || v<1 || v>cap || v!=..math.floor(v))return null,"INVALID_OPTIONS";
+            limits[k]=v;
+        }
+        var bytes=..crypt.random(12);if(!bytes)return null,"SOURCE_UNAVAILABLE";
+        var prefix=..string.hex(bytes),serial=0,lists={},size=0;
+        var fingerprint=function(v){if(v===null)return null;return ..JSON.stringify(v);};
+        var snapshot=function(s){
+            return ..table.assign(..table.clone(s.meta),{listId=s.id;items=..table.clone(s.items);pageCount=s.pages;
+                hasMore=s.next!==null;stopReason=s.stopReason;lastError=s.lastError});
+        };
+        var append=function(s,view,next){
+            s.pages++;s.lastError=null;
+            for(_,v in view.items){
+                if(s.seen[v.id])continue;
+                if(#s.items>=limits.maxItems)break;
+                s.seen[v.id]=true;..table.push(s.items,..table.clone(v));
+            }
+            var meta=..table.clone(view);meta.items=null;
+            s.meta=meta;
+            if(next!==null){
+                var fp=fingerprint(next);
+                if(s.used[fp]){next=null;s.stopReason="CURSOR_LOOP";}
+                elseif(s.pages>=limits.maxPages || #s.items>=limits.maxItems){next=null;s.stopReason="PAGINATION_LIMIT";}
+            }
+            s.next=null;if(next!==null)s.next=..table.clone(next);
+            return snapshot(s);
+        };
+        return {
+            canOpen=function(){if(size>=limits.maxLists)return null,"RESOURCE_LIMIT";return true;};
+            open=function(kind,context,view,next){
+                if(size>=limits.maxLists)return null,"RESOURCE_LIMIT";
+                serial++;var id=prefix++"-"++tostring(serial);
+                var s={id=id;kind=kind;context=..table.clone(context);items=[];seen={};used={};pages=0};
+                lists[id]=s;size++;return append(s,view,next);
+            };
+            request=function(id){
+                var s=lists[[id]];if(!s)return null,"LIST_NOT_FOUND";
+                if(s.next===null)return null,"END_OF_LIST";
+                return {kind=s.kind;context=..table.clone(s.context);cursor=..table.clone(s.next)};
+            };
+            commit=function(id,view,next){
+                var s=lists[[id]];if(!s)return null,"LIST_NOT_FOUND";
+                if(s.next===null)return null,"END_OF_LIST";
+                s.used[fingerprint(s.next)]=true;
+                return append(s,view,next);
+            };
+            fail=function(id,code){var s=lists[[id]];if(!s)return null,"LIST_NOT_FOUND";s.lastError=..hongguo.app.policy.safeError(code);return snapshot(s);};
+            get=function(id){var s=lists[[id]];if(!s)return null,"LIST_NOT_FOUND";return snapshot(s);};
+            close=function(id){if(!lists[[id]])return false;lists[id]=null;size--;return true;};
+            closeKind=function(kind){
+                var ids=[];for(id,s in lists)if(s.kind===kind)..table.push(ids,id);
+                for(_,id in ids){lists[id]=null;size--;}
+            };
+            clear=function(){lists={};size=0;};
+            size=function(){return size;};
+        };
+    };
+}
+/*****intellisense()
+hongguo.app.pageStore.create(options) = 本机有界分页会话，供 content 使用；无网络/界面
+hongguo.app.pageStore.create() = !hg_page_store.
+!hg_page_store.get(listId) = 无游标的公开快照，跨页按ID去重
+!hg_page_store.close(listId) = 释放单个列表
+end intellisense*****/

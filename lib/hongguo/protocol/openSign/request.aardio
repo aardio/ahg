@@ -1,0 +1,69 @@
+/*
+ SPDX-License-Identifier: Apache-2.0
+ Port of openhongguo sign/request.go, modified 2026-11-26.
+ One signer per anonymous client. Ticket selection is bounded, OFFLINE, and
+ follows upstream's two implemented F13 branches. It is not a network retry.
+*/
+
+import hongguo.protocol.openSign;
+import hongguo.protocol.openSign.medusa;
+import crypt.random;
+namespace hongguo.protocol.openSign.request {
+    var p=..hongguo.protocol.openSign.bits;
+    var m=..hongguo.protocol.openSign.medusa;
+    var s=..hongguo.protocol.openSign;
+    create=function(environment){
+        var env;
+        if(environment===null){
+            env=m.defaultEnv(..time.stamp());
+            var r=..crypt.random(8);
+            if(!r) return null,"RANDOM_FAILED";
+            env.PID=3000+p.readLE(r,0)%25000;
+            env.PPID=500+p.readLE(r,4)%700;
+        } else env=..table.clone(environment);
+        var counter=20;
+        return {sign=function(pairs,nowMillis,deviceID,body,entropy){
+            if(type(nowMillis)!="number"||nowMillis<1000||nowMillis>4102444800000||nowMillis!=..math.floor(nowMillis)
+                ||type(deviceID)!="string"||!#deviceID||(body!==null&&!type.isString(body))) return null,"INVALID_SIGN_INPUT";
+            var encoded,err=s.encodeQuery(pairs);
+            if(!encoded) return null,err;
+            var fields={};
+            for(_,pair in pairs){
+                if(fields[pair[1]]!==null||pair[1]=="ts"||pair[1]=="_rticket") return null,"INVALID_QUERY";
+                fields[pair[1]]=pair[2];
+            }
+            if(fields.device_id!==deviceID) return null,"DEVICE_MISMATCH";
+            if(entropy===null) entropy=..crypt.random(16);
+            if(!type.isString(entropy)||#entropy!=16) return null,"INVALID_ENTROPY";
+            var rnd={Message=p.readLE(entropy,0)&0x7fffffff;Key=p.readLE(entropy,4)&0x7fffffff;Packed=p.readLE(entropy,8)&0x7fffffff};
+            var query,input,ts,ticket,offsetUsed;
+            for(offset=0;255){
+                ticket=nowMillis+offset; ts=..math.floor(ticket/1000);
+                query=encoded++"&ts="++ts++"&_rticket="++ticket;
+                input,err=m.input(query,body,ts);
+                if(input){ offsetUsed=offset; break; }
+                if(err!="UNSUPPORTED_F13_VARIANT") return null,err;
+            }
+            if(!input) return null,"SIGN_VARIANT_UNAVAILABLE";
+            var requestEnv=..table.clone(env);
+            requestEnv.Device=m.deviceForFields(fields,deviceID);
+            if(#fields.channel) requestEnv.Channel=fields.channel;
+            counter++;
+            var medusa,signError=m.assemble(input,deviceID,requestEnv,rnd,counter);
+            if(!medusa) return null,signError;
+            var headers={
+                Accept="application/json; charset=utf-8,application/x-protobuf";
+                ["x-xs-from-web"]="0";["x-ss-req-ticket"]=tostring(ticket);["x-tt-request-tag"]="t=0;n=0";
+                ["sdk-version"]="2";["passport-sdk-version"]="50561";["x-vc-bdturing-sdk-version"]="3.7.2.cn";
+                ["x-khronos"]=tostring(ts);["x-ladon"]=..crypt.encodeBin(p.be32(ts));["x-argus"]=..crypt.encodeBin(p.le32(ts));
+                ["x-gorgon"]=s.gorgon(query,body,ts,p.readLE(entropy,12)&65535,m.flags(requestEnv));
+                ["x-helios"]=s.helios(ts,p.readLE(entropy,12));["x-medusa"]=medusa;["x-tt-dt"]=""
+            };
+            if(body!==null){ headers["Content-Type"]="application/json; charset=UTF-8";headers["x-ss-stub"]=..string.upper(..crypt.md5(body)); }
+            return {query=query;headers=headers;ticket=ticket;variant=input.variant;ticketOffset=offsetUsed};
+        }};
+    };
+}
+/**intellisense()
+hongguo.protocol.openSign.request.create(.(environment) = Host-only V5 request signer. A closure owns process environment and counter. No networking or retries.\n
+end intellisense**/

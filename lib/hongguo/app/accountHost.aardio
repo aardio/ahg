@@ -1,0 +1,245 @@
+/* Dedicated account thread: QR polling must never queue in front of media work.
+   Public web bridge gets only open()/snapshot(); the QR remains in a native form. */
+import win.ui;
+import thread.channel;
+import thread.table;
+import crypt;
+namespace hongguo.app.accountHost {
+    var errors={
+        ACCOUNT_NETWORK_ERROR="网络连接失败。";
+        ACCOUNT_INVALID_RESPONSE="登录服务暂不可用。";
+        ACCOUNT_SECURITY_BLOCKED="登录未完成。";
+        ACCOUNT_RATE_LIMITED="请求过于频繁。";
+        ACCOUNT_VERIFICATION_REQUIRED="请在手机上完成验证。";
+        ACCOUNT_REJECTED="登录未完成。";
+        ACCOUNT_QR_EXPIRED="二维码已过期。";
+        ACCOUNT_SESSION_INVALID="登录状态无效。";
+        ACCOUNT_STORE_LOCKED="账号正在使用中。";
+        ACCOUNT_STORE_FAILED="登录未完成。";
+        ACCOUNT_STORE_CLEANUP="登录未完成。";
+        ACCOUNT_IDENTITY_FAILED="登录未完成。";
+        ACCOUNT_SUPERSEDED="";
+        ACCOUNT_QR_INVALID="二维码无效。";
+        ACCOUNT_CLOSED="";
+    };
+    create=function(parent,options){
+        if(options===null)options={};
+        var input=..thread.channel(2),output=..thread.channel(2),shared=..thread.table();
+        shared.set("epoch",0);shared.set("closed",false);
+        var handle=..thread.create(function(input,output,shared,options){
+            import hongguo.app.account;
+            var epoch=0;
+            var cfg=table.assign({},options);cfg.isCurrent=function(){return !shared.get("closed")&&shared.get("epoch")===epoch;};
+            var ok,service,err=call(hongguo.app.account.create,null,cfg);
+            if(!ok){service=null;err="ACCOUNT_INVALID_RESPONSE";}
+            output.send({ready=!!service;state=service?service.status():{success=false;phase="error";errorCode=err}});
+            for(job in input.each()){
+                if(job.action==="stop"||shared.get("closed"))break;
+                epoch=job.epoch;
+                if(epoch!==shared.get("epoch")){
+                    output.send({epoch=epoch;state={success=false;phase="idle";errorCode="ACCOUNT_SUPERSEDED"}});
+                    continue;
+                }
+                var result;
+                if(!service)result={success=false;phase="error";errorCode=err};
+                elseif(job.action==="start")result=service.start();
+                elseif(job.action==="poll")result=service.poll();
+                elseif(job.action==="cancel")result=service.cancel();
+                elseif(job.action==="logout")result=service.logout();
+                elseif(job.action==="profile")result=service.refreshProfile();
+                else result=service.status();
+                output.send({epoch=epoch;state=result});
+            }
+            if(service)service.close();
+            shared.release();
+        },input,output,shared,options);
+        var state={initializing=true;ready=false;busy=false;phase="initializing";loggedIn=false};
+        var epoch=0,inflight=false,desired=null,closed=false,form=null,lastQr=null,nextPoll=0;
+        var render,dispatch,cancel,open,logout;
+        var inflightAction;
+        var wantOpen=false;
+        var armExit=false;
+        var clock=options.clock:..time.stamp;
+        var expireKnownSession=function(){
+            if(state.loggedIn && state.sessionExpiresAt && clock()>=state.sessionExpiresAt){
+                state.expired=true;state.loggedIn=false;state.sessionVerified=false;state.user=null;
+            }
+        };
+        var publicState=function(){
+            return {initializing=state.initializing;ready=state.ready;busy=state.busy;phase=state.phase;
+                loggedIn=state.loggedIn;user=state.user?{name=state.user.name}:null;
+                errorCode=state.errorCode;storageError=state.storageError;encrypted=state.encrypted;
+                sessionVerified=state.sessionVerified;expired=state.expired};
+        };
+        var clearQr=function(){
+            lastQr=null;state.qrcode=null;
+            if(form && form.accountView==="qr"){form.qr.background=0xFFFFFFFF;form.qr.text="";}
+        };
+        var pump=function(){
+            if(closed)return;
+            if(output.len()){
+                var message=output.receive(0);
+                if(message!==null){
+                    if(message.ready!==null){
+                        state.initializing=false;state.ready=message.ready;
+                        ..table.assign(state,message.state);state.busy=false;
+                    }
+                    else{
+                        var finished=inflightAction;inflight=false;inflightAction=null;
+                        if(message.epoch===epoch){
+                            ..table.assign(state,message.state);state.errorCode=message.state.errorCode;state.storageError=message.state.storageError;
+                            state.user=message.state.user;state.sessionExpiresAt=message.state.sessionExpiresAt;
+                            if(message.state.qrcode){lastQr=message.state.qrcode;}
+                            state.qrcode=null;
+                            if(state.phase!=="pending"&&state.phase!=="scanned")clearQr();
+                            state.busy=false;nextPoll=..time.stamp()+2000;
+                            expireKnownSession();
+                            if(form && form.accountView==="qr" && finished==="poll" && state.phase==="confirmed" && state.loggedIn){
+                                form.close();wantOpen=true;
+                            }
+                            if(form && form.accountView==="profile" && finished==="logout" && message.state.success)form.close();
+                        }
+                    }
+                }
+            }
+            if(!inflight&&desired!==null&&!state.initializing){var action=desired;desired=null;dispatch(action,false);}
+            expireKnownSession();
+            if(wantOpen && !state.initializing && !form){wantOpen=false;open();}
+            if(!inflight&&form&&form.accountView==="qr"&&state.ready&&(state.phase==="pending"||state.phase==="scanned")&&..time.stamp()>=nextPoll)dispatch("poll",false);
+            if(render)render();
+        };
+        dispatch=function(action,bump){
+            if(closed)return {errorCode="ACCOUNT_CLOSED"};
+            if(bump){epoch++;shared.set("epoch",epoch);}
+            if(inflight){desired=action;return {accepted=true};}
+            if(state.initializing){desired=action;return {accepted=true};}
+            inflight=true;inflightAction=action;state.busy=true;
+            input.send({action=action;epoch=epoch});
+            return {accepted=true};
+        };
+        cancel=function(){
+            if(closed)return;
+            epoch++;shared.set("epoch",epoch);desired="cancel";state.phase="idle";state.errorCode=null;clearQr();
+            if(!inflight&&!state.initializing){desired=null;dispatch("cancel",false);}
+            if(render)render();
+        };
+        render=function(){
+            if(!form)return;
+            var s=state;
+            if(form.accountView==="profile"){
+                var title=s.sessionVerified?"已登录":"本机已保存账号";
+                var sub=s.sessionVerified?"官网已确认当前账号":"尚未在线核验，可手动核验并刷新昵称。";
+                if(s.expired){title="登录已过期";sub="关闭后可重新扫码。";}
+                elseif(!s.ready || s.storageError){title="本机账号暂不可用";sub=errors[s.storageError:s.errorCode]:"无法读取本机账号状态。";}
+                elseif(inflightAction==="logout"){sub="正在退出本机账号…";}
+                elseif(inflightAction==="profile"){sub="正在向官网核验账号…";}
+                elseif(s.errorCode==="ACCOUNT_IDENTITY_FAILED"){sub="官网未能确认这是原账号，本机账号未更换。";}
+                elseif(s.errorCode==="ACCOUNT_NETWORK_ERROR"){sub="未能连接官网，仍保留本机账号。";}
+                elseif(s.errorCode){sub="未能完成操作："++(errors[s.errorCode]:"请稍后再试。");}
+                var name=s.user[["name"]];
+                var key=..string.join([title,sub,name:"",tostring(s.busy),tostring(armExit)],'\x1f');
+                if(form.profileKey===key)return;form.profileKey=key;
+                form.heading.text=title;form.profileName.text=name:((s.loggedIn && !s.storageError)?"官网未提供昵称":"");
+                form.status.text=sub;form.refresh.disabled=!s.loggedIn || s.busy || !s.ready || !!s.storageError;
+                form.signout.disabled=s.busy || !s.ready;
+                form.signout.text=armExit?"确认退出本机账号":"退出本机账号";
+                return;
+            }
+            var message="";
+            if(s.initializing||s.phase==="starting"||s.phase==="confirming")message="加载中…";
+            elseif(s.errorCode||s.storageError)message=errors[s.errorCode:s.storageError]:"登录未完成。";
+            elseif(s.phase==="expired")message="二维码已失效，请关闭后重新扫码。";
+            elseif(s.phase==="pending")message="等待扫码";
+            elseif(s.phase==="scanned")message="已扫码，请在手机上确认登录。";
+            if(form.status.text!==message)form.status.text=message;
+            if(lastQr&&form.qrData!==lastQr){
+                form.qrData=lastQr;
+                form.qr.text="";form.qr.background=..crypt.decodeBin(..string.slice(lastQr,23));
+            }
+            if(!lastQr){form.qrData=null;}
+        };
+        logout=function(){
+            if(closed)return {errorCode="ACCOUNT_CLOSED"};
+            armExit=false;clearQr();state.phase="idle";state.errorCode=null;dispatch("logout",true);render();return {accepted=true};
+        };
+        open=function(){
+                if(closed)return {errorCode="ACCOUNT_CLOSED"};
+                if(state.initializing){wantOpen=true;return {accepted=true};}
+                expireKnownSession();
+                if(form){form.show();form.setFocus();return {opened=true};}
+                var profile=state.loggedIn || !state.ready || state.storageError || inflightAction==="logout";
+                if(profile){
+                    form=..win.form(text="我的账号";right=399;bottom=282;bgcolor=0x271810;border="dialog frame";max=false;min=false);
+                    form.parent=parent;form.accountView="profile";armExit=false;
+                    form.add({
+                        heading={cls="plus";left=22;top=16;right=377;bottom=49;align="left";font=::LOGFONT(h=-21;weight=650);color=0xFFFFFF};
+                        profileName={cls="plus";left=22;top=52;right=377;bottom=82;align="left";font=::LOGFONT(h=-17);color=0xFFFFFF};
+                        status={cls="plus";left=22;top=86;right=377;bottom=125;align="left";font=::LOGFONT(h=-13);color=0xE8DBCE};
+                        source={cls="plus";text='这台电脑上的记录按账号分开保存。\n不会同步手机 App 的观看历史。';left=22;top=130;right=377;bottom=195;align="left";font=::LOGFONT(h=-14);color=0xE8DBCE};
+                        refresh={cls="button";text="核验账号并刷新昵称";left=22;top=213;right=199;bottom=251;tabstop=1};
+                        signout={cls="button";left=211;top=213;right=377;bottom=251;tabstop=1}
+                    });
+                    form.refresh.oncommand=function(){if(!state.busy && state.loggedIn && !state.storageError){armExit=false;dispatch("profile",false);render();}};
+                    form.signout.oncommand=function(){if(state.busy)return;if(armExit)logout();else{armExit=true;render();}};
+                }else{
+                    form=..win.form(text="扫码登录";right=399;bottom=409;bgcolor=0x271810;border="dialog frame";max=false;min=false);
+                    form.parent=parent;form.accountView="qr";
+                    form.add({
+                        help={cls="plus";text="使用红果短剧 App，在“我的”右上角菜单中找到“扫一扫”";left=24;top=18;right=375;bottom=44;align="center";font=::LOGFONT(h=-12);color=0xC8B09F};
+                        qr={cls="plus";text="";left=59;top=62;right=339;bottom=342;bgcolor=0xFFFFFF;color=0x555555;repeat="scale";font=::LOGFONT(h=-14)};
+                        status={cls="plus";left=24;top=356;right=375;bottom=385;align="center";valign="top";font=::LOGFONT(h=-12);color=0xE8DBCE};
+                    });
+                }
+                form.onDestroy=function(){
+                    form=null;armExit=false;
+                    if(!profile && state.phase!=="confirmed")cancel();
+                };
+                form.onCancel=function(){form.close();};
+                render();form.show();form.center(parent);form.setFocus();
+                if(!profile){
+                    clearQr();state.phase="starting";state.errorCode=null;dispatch("start",true);render();
+                }
+                return {opened=true};
+        };
+        var timer=parent.setInterval(pump,80);
+        var api={
+            open=open;
+            snapshot=function(){expireKnownSession();return publicState();};
+            // Native-only fence for temporary media, independent of history recording.
+            getCacheEpoch=function(){
+                expireKnownSession();
+                if(!closed && state.ready && !state.storageError && !desired && (!inflight || inflightAction==="profile"))
+                    return tostring(epoch)++(state.loggedIn ? ":account" : ":guest");
+            };
+            // Native-only; derive from committed identity, never a nickname or a JS parameter.
+            getLocalHistoryScope=function(installationKey){
+                if(closed || desired!==null || (inflight && inflightAction!=="profile"))return null,"HISTORY_OWNER_UNAVAILABLE",epoch;
+                import hongguo.app.watchScope;
+                // Display-only lookup is UID-pinned; it cannot revoke an active local playback lease.
+                var localState=(inflightAction==="profile")?..table.assign({},state,{busy=false}):state;
+                var scope,err=..hongguo.app.watchScope.fromAccount(localState,installationKey,clock());
+                return scope,err,epoch;
+            };
+            cancel=function(){cancel();return {accepted=true};};
+            logout=logout;
+            destroy=function(){
+                if(closed)return true;
+                closed=true;epoch++;shared.set("closed",true);shared.set("epoch",epoch);
+                parent.clearInterval(timer);if(form){var old=form;form=null;old.close();}
+                input.send({action="stop"});while(output.len())output.receive(0);
+                ..raw.closeHandle(handle);return true;
+            };
+            getForm=function(){return form;}; // native tests only, never export
+        };
+        return api;
+    };
+}
+/*****intellisense()
+hongguo.app.accountHost.create(parent,options) = 独立账号actor和非模态原生扫码窗口；不占用播放 worker
+hongguo.app.accountHost.create() = !hg_account_host.
+!hg_account_host.open() = 未登录时打开扫码窗口；已有本机账号仅打开账号资料，不联网
+!hg_account_host.snapshot() = 不含二维码/token/Cookie的账号公开状态
+!hg_account_host.cancel() = 立即递增代际取消扫码，迟到响应不能写入
+!hg_account_host.logout() = 本机退出并删除独立账号文件
+!hg_account_host.destroy() = 取消并停止账号线程、关闭窗口
+end intellisense*****/

@@ -1,0 +1,704 @@
+/*
+Thin native navigation adapter; channels are private, only snapshot() is public.
+*/
+
+import win.ui;
+import thread.channel;
+import hongguo.media.session;
+import hongguo.playback.playerController;
+import hongguo.app.policy;
+import hongguo.app.catalogModel;
+import hongguo.app.visibleLists;
+import hongguo.app.jobLane;
+import hongguo.app.episodePrefetch;
+namespace hongguo.app.navigation {
+    var safeError=..hongguo.app.policy.safeError,restricted=..hongguo.app.policy.restricted;
+    var catalogModel=..hongguo.app.catalogModel;
+    var validId=catalogModel.validId,projectSearch=catalogModel.projectSearch,projectSeries=catalogModel.projectSeries;
+    create=function(parent,options){
+        if(options===null)options={};
+        var visible,viewError=..hongguo.app.visibleLists.create(null,function(ref,id){
+            var watch=options.watch;
+            if(watch[["visibleTitle"]])return watch.visibleTitle(ref,id);
+        });
+        if(!visible)return null,viewError;
+        var useCache=options.videoCache===true;
+        // Foreground transport must stay efficient even without speculative caching.
+        var server,e=..hongguo.media.session.createServer(..table.assign({threadNum=4;asyncPrepare=true;networkReadAhead=true},options.serverOptions));
+        if(!server)return null,"SERVER_UNAVAILABLE";
+        var staged,stagedWarm,cachedMessage,controller,playerError,cache;
+        var cacheOwner=function(){if(options.cacheOwner)return options.cacheOwner();return "local";};
+        var detailVisit,detailSince,firstAttempt,nextAttempt;
+        var mediaEnded=false;
+        var watchInput,playingLease,loadedPath,sampleWatch,stopWatch,nextSample=0;
+        var watchLease=function(){if(options.watch)return options.watch.lease();};
+        var canAdoptCache=function(job){
+            return job.cacheOwner===cacheOwner() && (!job.cacheLease || options.watch.valid(job.cacheLease));
+        };
+        // Playback owns its playlist; browsing another series must not redirect EOF.
+        var playingSeries,pendingNext,continuedGeneration,continuation;
+        var eofArmed=false;
+        var submit,maybeAdvance,syncPlayerStatus,requestEpisode,playlistIntent,syncPlayerPlaylist,seasonCurrent;
+        var seasonAdvance,seasonLookup,seasonLookupError;
+        var seasonHint,hintAfter;
+        var listUi,listSeries,listGeneration,listStatusKey;
+        var playerOperation,projectedUi,projectedKey,playFailure;
+        var finishSeason=function(state,lookupError){
+            var lookup=seasonLookup;
+            seasonLookup,seasonAdvance,continuation,seasonLookupError=null,null,state,lookupError;
+            if(lookup)lookup.cancel();
+        };
+        var clearSeasonHint=function(){
+            var lookup=seasonHint[["lookup"]];seasonHint=null;
+            if(lookup)lookup.cancel();
+        };
+        var clearContinuation=function(){
+            finishSeason();clearSeasonHint();hintAfter=null;
+            playingSeries,pendingNext,continuedGeneration=null,null,null;
+            eofArmed=false;
+        };
+        var episodeTitle=catalogModel.episodeTitle;
+        var closed=false;
+        var serial,playEpoch=0,0;
+        var retirePlayback=function(){
+            playEpoch++;playerError=null;playFailure=null;mediaEnded=false;loadedPath=null;
+            if(cache)cache.discard();
+            clearContinuation();
+        };
+        var playerDefaults={config="no";volume="20";["keep-open"]="yes"};
+        if(useCache)..table.assign(playerDefaults,{cache="yes";["cache-secs"]="35";
+            ["demuxer-max-bytes"]="32MiB";["demuxer-max-back-bytes"]="8MiB";
+            ["cache-pause-initial"]="no";["cache-pause-wait"]="2.5"});
+        controller,e=..hongguo.playback.playerController.create(parent,{
+            title="红果原生播放器";portrait=true;
+            playerOptions=..table.assign(playerDefaults,options.playerOptions);
+            onUserClose=function(){retirePlayback();stopWatch();};
+            playerFactory=function(host,playerOptions){
+                var owned;
+                playerOptions.allowOpenFile=false;
+                playerOptions.onPlaylistIntent=function(action,id,context){
+                    if(!owned || controller.getPlayerWindow()!==owned)return {errorCode="SUPERSEDED"};
+                    return playlistIntent(action,id,context);
+                };
+                var factory=options.playerFactory : ..mpvPlayer.ui;
+                owned=factory(host,playerOptions);
+                return owned;
+            };
+            onMediaLoaded=function(native,path){
+                loadedPath=path;playerError=null;mediaEnded=false;hintAfter=..time.tick()+1000;
+                if(sampleWatch)sampleWatch();
+            };
+            onEof=function(){
+                // Native keep-open EOF is not a user pause. Project the operation
+                // in the same event turn instead of waiting for the next UI poll.
+                if(maybeAdvance)maybeAdvance();
+                if(syncPlayerStatus)syncPlayerStatus();
+            };
+            onError=function(){playerError="PLAYER_DECODE_FAILED";};
+            onEndFile=function(reason,errorCode){
+                // mpv reports asynchronous network/demux/decode errors here,
+                // not through the UI's synchronous command-error callback.
+                if(reason===0)mediaEnded=true;
+                else {
+                    mediaEnded=false;eofArmed=false;
+                    if(seasonAdvance)finishSeason();
+                    if(reason===4)playerError="PLAYER_DECODE_FAILED";
+                }
+            };
+            prepareSource=function(id){
+                var prepared,warm=staged,stagedWarm;staged,stagedWarm=null,null;
+                if(!prepared||prepared.clipId!==id)return null,"SOURCE_UNAVAILABLE";
+                if(!type.isString(prepared.source[["key"]])||#prepared.source.key!==16)return null,"UNSUPPORTED_ENCRYPTION";
+                var candidate,err=server.prepareClip(prepared.source,warm);
+                if(!candidate){
+
+                    if(err==="SUPERSEDED" || err==="LINK_EXPIRED")return null,err;
+                    return null,"SOURCE_UNAVAILABLE";
+                }
+                candidate.mediaInfo=prepared.mediaInfo;
+                candidate.streamId=prepared.streamId;return candidate;
+            };
+        });
+        if(!controller){server.stop();return null,e;}
+        var input=..thread.channel(2),output=..thread.channel(2);
+        var workerFactory=options.workerFactory;
+        if(workerFactory===null)workerFactory=function(config){import hongguo.app.nativeWorker;return hongguo.app.nativeWorker.create(config);};
+        var gate=..hongguo.app.requestGate,key=gate.create();
+        if(!key){controller.destroy();server.stop();return null,"SOURCE_UNAVAILABLE";}
+        var handle=..hongguo.app.jobLane.start(input,output,workerFactory,options.workerOptions,key);
+        if(!handle){gate.close(key);controller.destroy();server.stop();return null,"SOURCE_UNAVAILABLE";}
+        if(useCache)cache=..hongguo.app.episodePrefetch.create(workerFactory,options.workerOptions,key);
+        var ready,initializing,halted=false,true,false;
+        var searchView={items=[]},searchResult,series,seriesResult,directorySyncError;
+        var finishSearch=function(job,code){searchResult={jobId=job.jobId;errorCode=code;listRef=searchView.listRef};};
+        var finishSeries=function(job,code){
+            seriesResult={jobId=job.jobId;id=job.id;listRef=job.listRef;errorCode=code};
+        };
+        var busy,lastError,currentJob=false,null,null;
+        var failureState=function(){
+            var f=playFailure;
+            if(closed || !f || f.generation!==controller.getPlaybackState().generation)return;
+            var suggest=(f.stage==="source" || f.stage==="media") && ..hongguo.app.policy.suggestLogin(f.code)
+                && options.isAnonymous && options.isAnonymous();
+            return {jobId=f.jobId;code=f.code;stage=f.stage;automatic=f.automatic;nextSeason=f.nextSeason;
+                episodeNumber=f.episodeNumber;suggestLogin=!!suggest};
+        };
+        var reportPlayFailure=function(job,code,stage){
+            if(!code || job.playEpoch!==playEpoch || (job.season && job.season!==seasonAdvance))return;
+            if(job.season)finishSeason(code!=="SUPERSEDED" ? "failed" : null);
+            elseif(job.automatic && code!=="SUPERSEDED")continuation="failed";
+            if(code!=="SUPERSEDED")playFailure={jobId=job.jobId;episodeNumber=job.episodeNumber;stage=stage;
+                automatic=job.automatic;nextSeason=!!job.season;generation=controller.getPlaybackState().generation;code=code};
+        };
+        var allowSetup=options[["workerOptions"]][["profileSetup"]][["initialize"]]===true;
+
+        // Only the ACKed input, after its own file-loaded, may supply watch facts. Never use wall time.
+        sampleWatch=function(force=false){
+            var w=watchInput;if(!w || !options.watch || playerError)return;
+            if(!options.watch.valid(w.lease)){watchInput=null;return;}
+            var ui=controller.getPlayerWindow(),native=ui[["player"]];
+            if(!native || !w.path || loadedPath!==w.path || ui.currentFile!==w.path || controller.getPlaybackState().generation!==w.generation)return;
+            if(native.getProperty("path","string")!==w.path)return;
+            var pos=native.getProperty("time-pos","double"),duration=native.getProperty("duration","double");
+            if(type(pos)!=="number" || pos<=0 || type(duration)!=="number" || duration<=0)return;
+            if(!w.started){
+                w.started=true;if(!options.watch.begin(w.lease,w.dir,w.eid)){watchInput=null;return;}
+            }
+            var paused=native.getProperty("pause","bool"),kind="progress";
+            if(mediaEnded && eofArmed && native.getProperty("eof-reached","bool"))kind="eof";
+            elseif(force || (paused && !w.paused))kind="pause";
+            w.paused=paused;options.watch.sample(w.lease,pos,duration,kind);
+        };
+        stopWatch=function(){
+            // Close checkpoints the last verified (350 ms) sample. Do not ask a
+            // retiring mpv for fresh synchronous properties on the UI thread.
+            var hadInput=watchInput;
+            watchInput,playingLease=null,null;
+            if(hadInput)options.watch.stop();
+        };
+        var restriction=function(){
+            if(!halted && !closed){var code=gate.check(key);if(restricted(code)){halted=true;lastError=code;}}
+            if(halted)return gate.check(key):"ACCESS_DENIED";
+        };
+        var onResult=function(message){
+            if(closed)return;
+            if(message.action==="ready"){
+                initializing=false;ready=message.ready===true;
+                if(!ready)lastError=safeError(message.errorCode);
+                return;
+            }
+            if(!currentJob||message.jobId!==currentJob.jobId)return;
+            var job=currentJob,followPlaylist,first,failureStage="source";
+            if(job.season && job.action==="series")failureStage="directory";
+            if(message.warm && !canAdoptCache(job) && job.playEpoch===playEpoch && !restriction()){
+                // Owner or history preference changed before the ACK; resolve normally.
+                job.cacheOwner,job.cacheLease=null,null;input.send(job);return;
+            }
+            lastError=null;
+            // Cancel publication, never erase a restriction from a completed call.
+            var stopCode=restriction();
+            if(stopCode)lastError=stopCode;
+            elseif(restricted(message.errorCode)){lastError=safeError(message.errorCode);halted=true;}
+            elseif((job.action==="play" || job.resume || job.season) && job.playEpoch!==playEpoch){lastError="SUPERSEDED";}
+            elseif(job.season && !seasonCurrent(job.season)){lastError="SUPERSEDED";}
+            elseif(job.resume && !options.watch.valid(job.resume.lease)){lastError="SUPERSEDED";}
+            elseif(message.errorCode||!message.data){lastError=safeError(message.errorCode);}
+            elseif(job.action==="search")searchView=visible.publish("app.search",projectSearch(message.data));
+            elseif(job.action==="series" && (job.resume || job.season)){
+                // History and website cards only select an ID; both need a fresh App directory.
+                var dir=projectSeries(message.data);
+                if(!dir || dir.id!==job.id)lastError="INVALID_RESPONSE";
+                elseif(job.season){
+                    first=catalogModel.firstEpisode(dir);
+                    if(first && first.id!==job.season.clipId)followPlaylist=dir;
+                    else finishSeason("seasonUnavailable");
+                }
+                else followPlaylist=dir;
+            }
+            elseif(job.action==="series" && !visible.contains(job.listRef,job.id))lastError="SUPERSEDED";
+            elseif(job.action==="series"){
+                var projected=projectSeries(message.data);
+                if(projected&&projected.id===job.id){
+                    series=projected;
+                    // Optional native-only delivery to the content owner; never fetch the catalog twice.
+                    directorySyncError=null;
+                    if(options.onDirectory){
+                        var ok,result,code=call(options.onDirectory,null,..table.clone(series),job.listRef,job.jobId);
+                        if(!ok || result===false || code)directorySyncError="DIRECTORY_SYNC_FAILED";
+                    }
+                }
+                else lastError="INVALID_RESPONSE";
+            }
+            elseif(job.action==="play"){
+                failureStage="media";
+                staged=message.data;stagedWarm=message.warm;
+                staged.source.title=job.title;
+                var previousError,previousEnded=playerError,mediaEnded;
+                sampleWatch(true);
+                var guard;
+                if(job.resume || message.warm || job.season)guard=lambda() !closed && playEpoch===job.playEpoch && !restriction()
+                    && (!job.season || seasonCurrent(job.season)) && (!job.resume || options.watch.valid(job.resume.lease))
+                    && (!message.warm || canAdoptCache(job));
+                var state=controller.openEpisode(job.id,,job.resume[["start"]],guard);
+                if(!state.errorCode){
+                    if(watchInput)options.watch.stop();watchInput=null;
+                    if(playingSeries[["id"]]!==job.playlist.id)clearSeasonHint();
+                    playerError=null;mediaEnded=false;playingSeries=job.playlist;playingLease=job.watchLease;
+                    if(playingLease && options.watch.valid(playingLease)){
+                        var ui=controller.getPlayerWindow();watchInput={lease=playingLease;generation=state.generation;dir=job.playlist;eid=job.id;path=ui.currentFile};nextSample=0;
+                    }
+                    eofArmed=false;
+                    pendingNext,continuedGeneration=null,null;finishSeason();
+                }
+                elseif(!closed && job.playEpoch===playEpoch){
+                    // ui.loadFile can call onError synchronously before rejecting.
+                    // That failure belongs to the candidate, not the preserved media.
+                    playerError,mediaEnded=previousError,previousEnded;
+                }
+                staged,stagedWarm=null,null;
+                if(closed)return;
+                // A close during asynchronous MP4 planning must not resurrect playback.
+                if(job.playEpoch!==playEpoch)lastError="SUPERSEDED";
+                elseif(state.errorCode){
+                    lastError=safeError(state.errorCode);
+                    if(lastError==="PLAYER_LOAD_FAILED" || lastError==="SOURCE_COMMIT_FAILED" || lastError==="PLAYER_BUSY")failureStage="player";
+                }
+            }
+            if(restricted(lastError)){gate.note(key,lastError);halted=true;}
+            if(job.action==="play" || job.season)reportPlayFailure(job,lastError,failureStage);
+            if(job.action==="search")finishSearch(job,lastError);
+            if(job.action==="series" && !job.resume && !job.season)finishSeries(job,lastError);
+            currentJob=null;busy=false;
+            if(followPlaylist){
+                var r;
+                if(job.season)r=requestEpisode(followPlaylist,first.id,true,playingLease,null,job.season);
+                else r=requestEpisode(followPlaylist,job.resume.eid,false,job.resume.lease,job.resume);
+                if(r.errorCode){
+                    lastError=r.errorCode;
+                    if(job.season)reportPlayFailure(job,lastError,"source");
+                }
+            }
+            if(syncPlayerStatus)syncPlayerStatus();
+        };
+        var readPlayback=function(){
+            var p=controller.getPlaybackState(),atEof=false;
+            if(p.active && !server.getActive())playerError="LINK_EXPIRED";
+            var ui=controller.getPlayerWindow(),native=ui[["player"]];
+            if(p.active && type(native[["getProperty"]])=="function"){
+                // A replaced input may retain old EOF briefly before file-loaded.
+                // Never treat that retained EOF as the new episode's completion.
+                var path=native.getProperty("path","string");
+                if(path===null || ui.currentFile===null || path===ui.currentFile){
+                    var eof=native.getProperty("eof-reached","bool");
+                    if(eof!==null){
+                        if(!eof){
+                            mediaEnded=false;eofArmed=true;
+                            if(pendingNext || seasonAdvance){pendingNext=null;continuedGeneration=null;finishSeason();}
+                        }
+                        else {
+                            mediaEnded=eofArmed;
+                            atEof=mediaEnded && path!==null && path===ui.currentFile;
+                        }
+                    }
+                }
+                else mediaEnded=false;
+            }
+            return p,atEof;
+        };
+        seasonCurrent=function(attempt,p,atEof){
+            if(closed || !attempt || seasonAdvance!==attempt || options.autoAdvance===false || playerError || restriction())return false;
+            if(!p)p,atEof=readPlayback();
+            return seasonAdvance===attempt && atEof && !playerError && p.generation===attempt.generation
+                && p.clipId===attempt.clipId && cacheOwner()===attempt.ownerId;
+        };
+        var visibleVisit=function(id){
+            return id && detailVisit===id && seriesResult[["jobId"]]===id && !seriesResult.errorCode
+                && series[["id"]]===seriesResult.id && visible.contains(seriesResult.listRef,seriesResult.id);
+        };
+        var cacheCurrent=function(target,p,ownerId){
+            if(ownerId===null || target.ownerId!==ownerId)return false;
+            if(target.visit)return !p.active && visibleVisit(target.visit) && options.watch.valid(target.lease);
+            return p.active && !playerError && p.generation===target.generation;
+        };
+        var hasBuffer=function(seconds){
+            var ui=controller.getPlayerWindow(),native=ui[["player"]];
+            if(type(native[["getProperty"]])!=="function" || !loadedPath || loadedPath!==ui.currentFile
+                || native.getProperty("path","string")!==loadedPath || native.getProperty("pause","bool")
+                || native.getProperty("seeking","bool") || native.getProperty("paused-for-cache","bool"))return false;
+            var pos=native.getProperty("time-pos","double");if(type(pos)!=="number" || pos<0.4)return false;
+            var ahead=native.getProperty("demuxer-cache-duration","double"),speed=native.getProperty("speed","double") : 1;
+            if(type(ahead)==="number" && ahead>=seconds*..math.max(1,speed))return true;
+            // A short clip may already be buffered to the end; it can never reach
+            // the fixed ahead threshold. Use the last buffered media timestamp.
+            var last=native.getProperty("demuxer-cache-time","double"),duration=native.getProperty("duration","double");
+            return type(last)==="number" && type(duration)==="number" && duration>0 && last>=duration-0.35;
+        };
+        var updateCache=function(now){
+            var target=cache.poll(),p=controller.getPlaybackState(),ownerId=cacheOwner();
+            if(restriction() || !ready || ownerId===null){cache.discard();return;}
+            if(target && !cacheCurrent(target,p,ownerId)){cache.discard();target=null;}
+            if(busy){cache.yieldBandwidth();return;}
+            if(p.active){
+                if(target){if(!hasBuffer(4))cache.yieldBandwidth();return;}
+                if(!playingSeries || mediaEnded || playerError || nextAttempt===p.generation)return;
+                var next=catalogModel.nextEpisode(playingSeries,p.clipId);
+                if(next[["kind"]]!=="next"){nextAttempt=p.generation;return;}
+                if(hasBuffer(8) && cache.offer({generation=p.generation;sid=playingSeries.id;eid=next.episode.id;ownerId=ownerId}))nextAttempt=p.generation;
+                return;
+            }
+            if(target || !options.watch || firstAttempt===detailVisit || !visibleVisit(detailVisit) || now<detailSince+650)return;
+            var first;
+            for(_,ep in series.episodes)if(ep.number===1){first=ep;break;}
+            if(!first[["playable"]]){firstAttempt=detailVisit;return;}
+            // Unknown/disabled history is not evidence of an unwatched episode.
+            var lease=watchLease();
+            if(!lease || options.watch.hasWatched(series.id,first.id)!==false){firstAttempt=detailVisit;return;}
+            if(cache.offer({visit=detailVisit;lease=lease;sid=series.id;eid=first.id;ownerId=ownerId}))firstAttempt=detailVisit;
+        };
+        var nextCacheCheck=0;
+        var interval=parent.setInterval(function(){
+            var message=cachedMessage;cachedMessage=null;
+            // A zero wait is a nonblocking poll; a publication/signalling race can be retried next tick.
+            if(!message && output.len())message=output.receive(0);
+            if(message!==null){
+                var ok=call(onResult,null,message);
+                if(!ok&&!closed){
+                    if(currentJob[["action"]]==="play" || currentJob[["season"]])reportPlayFailure(currentJob,"INTERNAL_ERROR","client");
+                    if(currentJob[["action"]]==="search")finishSearch(currentJob,"SOURCE_UNAVAILABLE");
+                    if(currentJob[["action"]]==="series" && !currentJob.resume && !currentJob.season)finishSeries(currentJob,"SOURCE_UNAVAILABLE");
+                    staged,stagedWarm,currentJob=null,null,null;busy=false;lastError="INTERNAL_ERROR";
+                }
+            }
+            if(!closed && maybeAdvance)maybeAdvance();
+            if(!closed && watchInput && ..time.stamp()>=nextSample){nextSample=..time.stamp()+350;sampleWatch();}
+            if(!closed && cache && ..time.stamp()>=nextCacheCheck){
+                var now=..time.stamp();nextCacheCheck=now+200;updateCache(now);
+            }
+            if(!closed && syncPlayerStatus)syncPlayerStatus();
+        },40);
+        submit=function(job){
+            if(closed)return {errorCode="CONTROLLER_CLOSED"};
+            var code=restriction();if(code)return {errorCode=code};
+            if(initializing)return {errorCode="INITIALIZING"};
+            if(!ready)return {errorCode=lastError:"PROFILE_NOT_READY"};
+
+            if(busy)return {errorCode="BUSY"};
+            serial++;job.jobId=serial;currentJob=job;busy=true;lastError=null;
+            if(job.action==="play")playFailure=null;
+            if(!job.automatic && (job.action==="play" || job.resume)){
+                finishSeason();pendingNext=null;continuedGeneration=controller.getPlaybackState().generation;
+            }
+            // Publish the job BEFORE painting/animation can post more UI work.
+            // channel.send may pump messages; doing it after native UI updates
+            // can reenter an outstanding WebView call and strand the submission.
+            var warm;
+            if(cache){
+                var target=cache.poll();
+                if(job.action==="play"){
+                    if(target && target.sid===job.playlist.id && target.eid===job.id
+                        && cacheCurrent(target,controller.getPlaybackState(),cacheOwner())){
+                        warm=cache.take();if(warm)job.cacheOwner,job.cacheLease=target.ownerId,target.lease;
+                    }
+                    else cache.discard();
+                }
+                elseif(target[["visit"]] || job.resume || job.season)cache.discard();
+                else cache.yieldBandwidth();
+            }
+            if(warm)cachedMessage={action="play";jobId=job.jobId;data=warm.prepared;warm=warm};
+            else input.send(job);
+            if(syncPlayerStatus)syncPlayerStatus();
+            return {accepted=true;jobId=job.jobId};
+        };
+        requestEpisode=function(playlist,id,automatic=false,ticket,resume,season){
+            if(resume && !options.watch.valid(ticket))return {errorCode="SUPERSEDED"};
+            var ep;
+            for(_,v in playlist[["episodes"]])if(v.id===id){
+                if(ep)return {errorCode="CLIP_NOT_FOUND"};
+                ep=v;
+            }
+            if(!validId(id)||!ep)return {errorCode="CLIP_NOT_FOUND"};
+            if(!ep.playable)return {errorCode="ACCESS_DENIED"};
+            return submit({action="play";id=id;title=episodeTitle(playlist,ep);episodeNumber=ep.number;
+                playlist=..table.clone(playlist);playEpoch=playEpoch;automatic=automatic;watchLease=ticket;resume=resume;season=season});
+        };
+        playlistIntent=function(action,id,context){
+            var p=controller.getPlaybackState();
+            if(closed || !p.active || !playingSeries || context[["listId"]]!==playingSeries.id || context[["currentId"]]!==p.clipId)return {errorCode="SUPERSEDED"};
+            var ui=controller.getPlayerWindow();
+            if(type(ui[["getPlaylistState"]])==="function" && context[["revision"]]!==ui.getPlaylistState().revision)return {errorCode="SUPERSEDED"};
+            if(action==="previous" || action==="next"){
+                var plan;
+                if(action==="previous")plan=catalogModel.previousEpisode(playingSeries,p.clipId);
+                else plan=catalogModel.nextEpisode(playingSeries,p.clipId);
+                if(!plan || plan.kind!==action || plan.episode.id!==id)return {errorCode="CLIP_NOT_FOUND"};
+            }
+            elseif(action!=="select")return {errorCode="CLIP_NOT_FOUND"};
+            return requestEpisode(playingSeries,id,false,playingLease);
+        };
+        syncPlayerPlaylist=function(ui){
+            if(type(ui[["setPlaylist"]])!=="function" || type(ui[["setPlaylistState"]])!=="function")return;
+            var p=controller.getPlaybackState();
+            if(!playingSeries || !p.active)return;
+            var pendingId;
+            if(busy && currentJob[["action"]]==="play" && currentJob.playEpoch===playEpoch && currentJob.playlist.id===playingSeries.id)pendingId=currentJob.id;
+            elseif(pendingNext && pendingNext.playlist.id===playingSeries.id)pendingId=pendingNext.episode.id;
+            var locked=busy || pendingNext!==null;
+            var key=tostring(locked)++"|"++tostring(pendingId)++"|"++tostring(halted);
+            var rebuild=ui!==listUi || listSeries!==playingSeries || listGeneration!==p.generation;
+            // The 40 ms player tick must not rescan an unchanged episode list.
+            if(!rebuild && key===listStatusKey)return;
+            var before=catalogModel.previousEpisode(playingSeries,p.clipId),after=catalogModel.nextEpisode(playingSeries,p.clipId);
+            var state={listId=playingSeries.id;title=playingSeries.title;currentId=p.clipId;pendingId=pendingId;
+                previousId=before[["episode"]][["id"]];nextId=after[["episode"]][["id"]];busy=locked;
+                previousEnabled=before[["kind"]]==="previous";nextEnabled=after[["kind"]]==="next";enabled=!halted;};
+            if(rebuild){
+                var display=[];
+                for(_,ep in playingSeries.episodes)..table.push(display,{id=ep.id;label=tostring(ep.number);
+                    title=episodeTitle(playingSeries,ep);playable=ep.playable;reason=ep.playable ? "" : "当前不可播放"});
+                ui.setPlaylist(display,state);
+                listUi,listSeries,listGeneration=ui,playingSeries,p.generation;
+            }
+            else ui.setPlaylistState(state);
+            listStatusKey=key;
+        };
+        var prepareSeasonHint=function(){
+            var hint=seasonHint;
+            if(hint){
+                if(!hint.lookup || hint.settled)return;
+                if(cacheOwner()!==hint.ownerId){var lookup=hint.lookup;hint.lookup=null;lookup.cancel();return;}
+            }
+            else {
+                if(!options.beginNextSeason || !playingSeries || busy || !eofArmed || !hintAfter || ..time.tick()<hintAfter)return;
+                var ui=controller.getPlayerWindow();
+                if(!loadedPath || loadedPath!==ui[["currentFile"]])return;
+                var ownerId=cacheOwner();if(ownerId===null)return;
+                // One public card lookup per playing season, not per episode.
+                // Never prepare the next directory, source or media before EOF.
+                hint={id=playingSeries.id;ownerId=ownerId};seasonHint=hint;
+                hint.lookup=options.beginNextSeason({id=hint.id;title=playingSeries.title},true);
+            }
+            if(hint.lookup && hint.lookup.poll())hint.settled=true;
+        };
+        maybeAdvance=function(){
+            if(closed)return;
+            var p,atEof=readPlayback();
+            if(seasonAdvance && !seasonCurrent(seasonAdvance,p,atEof))finishSeason();
+            if(options.autoAdvance===false || restriction() || playerError || !p.active){clearSeasonHint();return;}
+            if(!mediaEnded){prepareSeasonHint();return;}
+            if(continuedGeneration!==p.generation){
+                continuedGeneration=p.generation;sampleWatch(true);
+                var plan=catalogModel.nextEpisode(playingSeries,p.clipId);
+                if(!plan)return;
+                if(plan.kind==="next"){
+                    pendingNext={generation=p.generation;clipId=p.clipId;episode=plan.episode;playlist=playingSeries};
+                    continuation="waiting";
+                }
+                else {
+                    continuation=plan.kind;
+                    if(atEof && plan.kind==="complete" && options.beginNextSeason && catalogModel.isSeasonEnd(playingSeries,p.clipId)){
+                        var ownerId=cacheOwner();
+                        if(ownerId!==null){
+                            var hint=seasonHint,lookup=hint[["lookup"]];
+                            if(hint[["id"]]===playingSeries.id && hint.ownerId===ownerId && lookup[["promote"]] && lookup.promote()){
+                                hint.lookup=null;seasonLookup=lookup;
+                            }
+                            else {
+                                clearSeasonHint();
+                                seasonLookup=options.beginNextSeason({id=playingSeries.id;title=playingSeries.title});
+                            }
+                            if(seasonLookup){
+                                seasonAdvance={generation=p.generation;clipId=p.clipId;ownerId=ownerId};
+                                continuation="findingSeason";
+                            }
+                        }
+                    }
+                }
+            }
+            if(seasonLookup){
+                var lookup=seasonLookup,result=lookup.poll();
+                if(!result || seasonLookup!==lookup)return;
+                seasonLookup=null;
+                if(result.errorCode){finishSeason("seasonUnknown",result.errorCode);return;}
+                if(!validId(result.id) || result.id===playingSeries.id){finishSeason("complete");return;}
+                seasonAdvance.targetId=result.id;
+            }
+            if(seasonAdvance){
+                if(!busy && continuation==="findingSeason"){
+                    if(!seasonCurrent(seasonAdvance)){finishSeason();return;}
+                    continuation="openingSeason";
+                    var job={action="series";id=seasonAdvance.targetId;season=seasonAdvance;playEpoch=playEpoch;automatic=true;episodeNumber=1};
+                    var receipt=submit(job);
+                    if(receipt.errorCode){lastError=receipt.errorCode;reportPlayFailure(job,lastError,"directory");}
+                }
+                return;
+            }
+            if(!pendingNext || busy)return;
+            var next=pendingNext;
+            pendingNext=null;
+            if(next.generation!==p.generation || next.clipId!==p.clipId)return;
+            continuation="opening";
+            var receipt=requestEpisode(next.playlist,next.episode.id,true,playingLease);
+            if(receipt.errorCode){lastError=receipt.errorCode;continuation="failed";}
+        };
+        syncPlayerStatus=function(){
+            if(closed)return;
+            var ui=controller.getPlayerWindow();
+            if(!ui){playerOperation=null;projectedUi=null;projectedKey=null;listUi=null;listSeries=null;listGeneration=null;listStatusKey=null;return;}
+            syncPlayerPlaylist(ui);
+            // Optional for injected players; the public UI implements all three.
+            if(type(ui[["beginOperation"]])!=="function" || type(ui[["endOperation"]])!=="function"
+                || type(ui[["setStatus"]])!=="function")return;
+            if(ui!==projectedUi){projectedUi=ui;playerOperation=null;projectedKey=null;}
+            var p=controller.getPlaybackState(),key,message="",kind="info",operation=false;
+            if(busy && seasonAdvance && currentJob[["season"]]===seasonAdvance){
+                operation=true;key="season:"++tostring(p.generation);
+                message="正在准备下一季第 1 集，请稍候…";
+            }
+            elseif(busy && currentJob[["action"]]==="play" && !currentJob.season && currentJob.playEpoch===playEpoch){
+                operation=true;key="play:"++tostring(currentJob.jobId);
+                message="正在准备第 "++tostring(currentJob.episodeNumber)++" 集，请稍候…";
+            }
+            elseif(continuation==="waiting" && pendingNext){
+                operation=true;key="wait:"++tostring(p.generation);
+                message="正在等待，随后播放第 "++tostring(pendingNext.episode.number)++" 集…";
+            }
+            elseif(playerError){
+                key="media:"++playerError;kind="error";
+                message=playerError==="LINK_EXPIRED" ? "播放链接已失效，请手动重新打开。" : "当前媒体加载或播放失败，请手动重试。";
+            }
+            elseif(playFailure && playFailure.generation===p.generation){
+                var f=failureState();
+                key="failed:"++tostring(playFailure.jobId)++":"++playFailure.code++":"++tostring(f.suggestLogin);kind="error";
+                if(restricted(playFailure.code))message="访问受限，已停止后续换集请求。";
+                elseif(playFailure.nextSeason)message="下一季未打开，已保留本集；可手动选集。";
+                elseif(p.active)message=playFailure.automatic ? "下一集未打开，已保留本集；可手动重试。" : "切集失败，原播放已保留；可手动重试。";
+                else message="视频未打开，请手动重试。";
+                message++="（"++playFailure.code++"）";
+                if(f.suggestLogin)message++=halted ? "当前未登录，可在主窗口扫码登录，再重启客户端手动选集。" : "当前未登录，可在主窗口右上角扫码登录后手动重试。";
+            }
+            elseif(mediaEnded && continuation==="complete"){
+                key="complete";message="已到最后一集 · 点击重播本集";kind="ended";
+            }
+            elseif(mediaEnded && continuation==="unavailable"){
+                key="unavailable";message="下一集不可播放 · 可重播本集";kind="ended";
+            }
+            elseif(mediaEnded && continuation==="findingSeason"){
+                key="findingSeason";message="正在查找下一季…";
+            }
+            elseif(mediaEnded && continuation==="seasonUnknown"){
+                key="seasonUnknown:"++(seasonLookupError:"");kind="ended";
+                if(seasonLookupError==="WEB_SEARCH_RESTRICTED")message="官网搜索受限 · 可重播本集";
+                elseif(seasonLookupError==="SUPERSEDED")message="已取消查找下一季 · 可重播本集";
+                else message="下一季查询失败（"++(seasonLookupError:"UNKNOWN")++"） · 可重播本集";
+            }
+            elseif(mediaEnded && continuation==="seasonUnavailable"){
+                key="seasonUnavailable";message="下一季第 1 集不可播放 · 可重播本集";kind="ended";
+            }
+            else key="clear";
+            if(key===projectedKey)return;
+            if(operation)playerOperation=ui.beginOperation(message);
+            elseif(playerOperation!==null){
+                ui.endOperation(playerOperation,message,kind);playerOperation=null;
+            }
+            else ui.setStatus(message,kind);
+            projectedKey=key;
+        };
+        var canRetryStartup=lambda() allowSetup && !closed && !ready && !initializing && lastError!=="PROFILE_ACCOUNT_RESET_FAILED" && !restriction();
+        var api={
+            retryStartup=function(){
+                if(!canRetryStartup())return {errorCode=restriction():"INITIALIZING"};
+                initializing=true;lastError=null;
+                var nextIn,nextOut=..thread.channel(2),..thread.channel(2);
+                var nextHandle=..hongguo.app.jobLane.start(nextIn,nextOut,workerFactory,options.workerOptions,key);
+                if(!nextHandle){initializing=false;lastError="SOURCE_UNAVAILABLE";return {errorCode=lastError};}
+                input.send({action="stop"});..raw.closeHandle(handle);
+                input,output,handle=nextIn,nextOut,nextHandle;
+                return {accepted=true};
+            };
+            search=function(keyword){
+                var query,err=catalogModel.query(keyword);
+                if(!query)return {errorCode=err};
+                return submit({action="search";keyword=query});
+            };
+            // Host-only publication; the browser can select members, never supply a list.
+            publishShelf=function(source,rows,appendRef){
+                if(closed)return null,"CONTROLLER_CLOSED";
+                if(source==="app.search")return null,"INVALID_ACTION";
+                return visible.publish(source,rows,appendRef);
+            };
+            dropShelf=function(source){if(source!=="app.search")return visible.drop(source);return false;};
+            observeCardSummary=function(ref,id,data){if(closed)return null,"CONTROLLER_CLOSED";return visible.observeSummary(ref,id,data);};
+            hasCardSummary=visible.hasSummary;
+            pollCardMetrics=visible.pollMetrics;
+            getCardObservations=function(ref,id){if(closed)return null,"CONTROLLER_CLOSED";return visible.observations(ref,id);};
+            getSeries=function(id,listRef){
+                // Compatibility for native callers only. The JS export requires an explicit ref.
+                if(listRef===null)listRef=searchView.listRef;
+                if(!visible.contains(listRef,id))return {errorCode="INVALID_SERIES_ID"};
+                return submit({action="series";id=id;listRef=listRef});
+            };
+            containsVisible=visible.contains;
+            visibleTitle=visible.title;
+            dropRelated=visible.dropRelated;
+            // Only a real, current directory job can authorize first-episode prefetch.
+            setDetailVisit=function(id){
+                if(!cache)return;
+                if(type(id)!=="number" || id!==seriesResult[["jobId"]])id=null;
+                if(id!==detailVisit){detailVisit=id;detailSince=..time.stamp();}
+            };
+            // The WebView selects from one completed visit, not from whatever native last browsed.
+            openVisibleEpisode=function(id,jobId){
+                if(!seriesResult || seriesResult.errorCode || seriesResult.jobId!==jobId || !visible.contains(seriesResult.listRef,seriesResult.id)
+                    || (currentJob[["action"]]==="series" && !currentJob.season))return {errorCode="SUPERSEDED"};
+                return requestEpisode(series,id,false,watchLease());
+            };
+            openEpisode=function(id){return requestEpisode(series,id,false,watchLease());};
+            resumeWatch=function(ref,sid,eid){
+                if(!options.watch)return {errorCode="SUPERSEDED"};
+                var target,err=options.watch.resolve(ref,sid,eid);if(!target)return {errorCode=err};
+                return submit({action="series";id=target.sid;resume=target;playEpoch=playEpoch});
+            };
+            closeEpisode=function(){
+                retirePlayback();controller.closeEpisode();server.closeClip();stopWatch();
+                return {closed=true};
+            };
+            // Native-only. Checking App readiness need not copy a catalog or touch mpv.
+            getContentGate=function(){return key;};
+            getAppAvailability=function(){return {initializing=initializing;ready=ready};};
+            snapshot=function(seriesSeen,useWebSearch=false){
+                var stopCode=restriction();if(stopCode)lastError=stopCode;
+                var p=readPlayback();
+                var s={ready=ready;initializing=initializing;retryStartup=canRetryStartup();busy=busy;halted=halted;action=currentJob[["action"]];errorCode=lastError;
+                    seriesResult=seriesResult ? ..table.clone(seriesResult) : null;directorySyncError=directorySyncError;
+                    playback={active=p.active;hasPlayer=p.hasPlayer;clipId=p.clipId;title=p.title;generation=p.generation;errorCode=playerError;ended=mediaEnded;
+                        autoAdvance=options.autoAdvance!==false;continuation=continuation;failure=failureState()}};
+                if(!useWebSearch){
+                    s.items=..table.clone(searchView.items);s.searchListRef=searchView.listRef;
+                    if(searchResult)s.searchResult=..table.clone(searchResult);
+                }
+                if(seriesSeen!==null && seriesSeen===seriesResult[["jobId"]])s.seriesUnchanged=true;
+                elseif(series && (seriesSeen===null || !seriesResult[["errorCode"]]))s.series=..table.clone(series);
+                return s;
+            };
+            destroy=function(){
+                if(closed)return true;
+                // Fence timers and late publications before any cleanup can pump UI messages.
+                closed=true;gate.close(key);parent.clearInterval(interval);
+                stopWatch();playEpoch++;staged,stagedWarm,cachedMessage=null,null,null;clearContinuation();
+                if(cache)cache.close();
+                server.closeClip();controller.destroy();server.stop();
+                // Channel.close is local, not a cross-thread wakeup: enqueue stop.
+                // At most one job is outstanding; capacity two lets a late result
+                // finish even when the UI no longer drains results.
+                input.send({action="stop"});
+                while(output.len())output.receive(0);
+                ..raw.closeHandle(handle);
+                return true;
+            };
+            // Host-only test/diagnostic access, never wb.export this object wholesale.
+            getController=function(){return controller;};
+            getServer=function(){return server;};
+        };
+        return api;
+    };
+}

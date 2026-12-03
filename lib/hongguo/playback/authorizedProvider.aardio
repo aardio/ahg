@@ -1,0 +1,372 @@
+/*
+Host-only adapter boundary for an authorized playback Provider.
+
+This module deliberately does not know a real platform endpoint or device
+value. The transport returns a provider wire response; mapResponse may be
+replaced when an authorized response uses a different field layout. The
+adapter still validates the normalized model and keeps source credentials
+behind the host-side openSource callback.
+*/
+
+import inet.url;
+import hongguo.lease;
+import hongguo.playback.resolver;
+
+namespace hongguo.playback.authorizedProvider {
+    var validId = function(id){
+        return type(id) == "string" && #id > 0 && #id <= 64 && ..string.match(id,"^[A-Za-z0-9_-]+$");
+    };
+
+    var nonEmptyString = function(value){
+        return type(value) == "string" && #value > 0;
+    };
+
+    var positiveInteger = function(value){
+        return type(value) == "number" && value%1 == 0 && value > 0 && value <= 9007199254740991;
+    };
+
+    var safeError = function(code){
+        if(code === "INVALID_ID" || code === "CLIP_NOT_FOUND" || code === "STREAM_NOT_FOUND"
+            || code === "UNSUPPORTED_STREAM" || code === "UNSUPPORTED_CODEC" || code === "NO_DESKTOP_QUALITY"
+            || code === "INVALID_MODEL" || code === "INVALID_SOURCE" || code === "INVALID_SOURCE_HEADERS"
+            || code === "PLAYBACK_DENIED" || code === "LINK_EXPIRED" || code === "PROVIDER_TIMEOUT"
+            || code === "PROVIDER_UNAVAILABLE" || code === "SOURCE_UNAVAILABLE"
+            || code === "CONTENT_KEY_REQUIRED" || code === "UNSUPPORTED_ENCRYPTION") return code;
+        return "PROVIDER_UNAVAILABLE";
+    };
+
+    var copyHeaders = function(headers){
+        if(headers === null) return {};
+        if(type(headers) != "table") return null,"INVALID_SOURCE_HEADERS";
+
+        var result = {};
+        for(name,value in headers){
+            if(type(name) != "string" || !#name || type(value) != "string"
+                || ..string.find(name,"[\r\n]") || ..string.find(value,"[\r\n]")) return null,"INVALID_SOURCE_HEADERS";
+
+            var lower = ..string.lower(name);
+            // Range, credentials and identity headers belong to the host
+            // adapters. A Provider response cannot smuggle them into mpv.
+            if(lower === "range" || lower === "if-match" || lower === "accept-encoding"
+                || lower === "host" || lower === "content-length" || lower === "user-agent"
+                || lower === "referer" || lower === "cookie" || lower === "authorization"
+                || lower === "proxy-authorization") return null,"INVALID_SOURCE_HEADERS";
+            result[name] = value;
+        }
+        return result;
+    };
+
+    var strongEtag = function(value){
+        return type(value) == "string" && ..string.match(value,`^"[!#-~]*"$`);
+    };
+
+    var normalizeSource = function(media,userAgent){
+        if(type(media) != "table") return null,"INVALID_SOURCE";
+
+        if(!nonEmptyString(userAgent) || ..string.find(userAgent,"[\r\n]") || ..string.indexOf(userAgent,'\0')) return null,"INVALID_SOURCE";
+        var url = media.url;
+        if(!nonEmptyString(url) || ..string.find(url,"[\r\n\t ]") || ..string.indexOf(url,'\0')) return null,"INVALID_SOURCE";
+        var urlInfo = ..inet.url.split(url);
+        if(type(urlInfo) != "table" || urlInfo.scheme !== "https" || !nonEmptyString(urlInfo.host)
+            || urlInfo.user !== null || urlInfo.password !== null || urlInfo.location !== null) return null,"INVALID_SOURCE";
+
+        var size = media.size;
+        if(!positiveInteger(size)) return null,"INVALID_SOURCE";
+
+        var etag = media.etag;
+        var expiresAt = media.expires_at;
+        if(etag === null && expiresAt === null) return null,"INVALID_SOURCE";
+        if(etag !== null && !strongEtag(etag)) return null,"INVALID_SOURCE";
+        if(expiresAt !== null){
+            var leaseOk,leaseErr = ..hongguo.lease.check(expiresAt);
+            if(!leaseOk) return null,leaseErr;
+        }
+
+        var headers,headersErr = copyHeaders(media.headers);
+        if(!headers) return null,headersErr;
+
+        var referer = media.referer;
+        if(referer !== null && (type(referer) != "string" || ..string.find(referer,"[\r\n]"))) return null,"INVALID_SOURCE";
+
+        var maxRedirects = media.max_redirects;
+        if(maxRedirects !== null && (type(maxRedirects) != "number" || maxRedirects%1 != 0 || maxRedirects < 0 || maxRedirects > 5)) return null,"INVALID_SOURCE";
+
+        var proxy = media.proxy;
+        if(proxy !== null && proxy !== false && type(proxy) != "string") return null,"INVALID_SOURCE";
+
+        for(i,name in ["connect_timeout","request_timeout","receive_timeout"]){
+            var value = media[name];
+            if(value !== null && (!positiveInteger(value) || value > 600000)) return null,"INVALID_SOURCE";
+        }
+
+        var source = {
+            url=url;
+            size=size;
+            etag=etag;
+            expiresAt=expiresAt;
+            headers=headers;
+            userAgent=userAgent;
+            referer=referer;
+            maxRedirects=maxRedirects;
+            proxy=proxy;
+            connectTimeout=media.connect_timeout;
+            requestTimeout=media.request_timeout;
+            receiveTimeout=media.receive_timeout
+        };
+
+        // key_hex is intentionally host-only. It is never part of the model
+        // returned to JS and is optional because clear signed media needs none.
+        var keyHex = media.key_hex;
+        if(keyHex !== null){
+            if(type(keyHex) != "string" || #keyHex != 32 || !..string.match(keyHex,"^[0-9a-fA-F]{32}$")) return null,"INVALID_SOURCE";
+            var key = ..string.unhex(keyHex);
+            if(!key || #key != 16) return null,"INVALID_SOURCE";
+            source.key = key;
+        }
+        return source;
+    };
+
+    // Default, platform-neutral wire contract used by tests and by a future
+    // authorized mapper. Real platform fields must be mapped explicitly at
+    // this boundary; no fuzzy search through JSON is allowed.
+    var mapWireResponse = function(clipId,raw,userAgent){
+        if(type(raw) != "table" || raw.version !== 1 || raw.clip_id !== clipId
+            || !nonEmptyString(raw.title) || !..table.isArrayLike(raw.streams)) return null,"INVALID_MODEL";
+
+        var count = ..table.len(raw.streams);
+        if(count < 1 || count > 64) return null,"INVALID_MODEL";
+
+        var model = {version=1;clipId=clipId;title=raw.title;streams=[]};
+        var sources = {};
+        var seen = {};
+        for(i=1,count){
+            var wire = raw.streams[i];
+            if(type(wire) != "table") return null,"INVALID_MODEL";
+
+            var id = wire.stream_id;
+            var mimeType = wire.mime;
+            var codecType = wire.codec;
+            if(!validId(id) || seen[id] || !nonEmptyString(mimeType) || !nonEmptyString(codecType)) return null,"INVALID_MODEL";
+            seen[id] = true;
+
+            // Keep private media unexamined until the Resolver selects this ID.
+            var stream = {id=id;mimeType=mimeType;codec_type=codecType};
+            var quality = wire.quality;
+            if(quality !== null){
+                if(!positiveInteger(quality)) return null,"INVALID_MODEL";
+                stream.quality = quality;
+            }
+
+            var definition = wire.definition;
+            if(definition !== null){
+                if(type(definition) != "string" || !#definition) return null,"INVALID_MODEL";
+                stream.definition = definition;
+            }
+
+            var width,height = wire.width,wire.height;
+            if(width !== null || height !== null){
+                if(!positiveInteger(width) || !positiveInteger(height)) return null,"INVALID_MODEL";
+                stream.width,stream.height = width,height;
+            }
+
+            var vwidth,vheight = wire.vwidth,wire.vheight;
+            if(vwidth !== null || vheight !== null){
+                if(!positiveInteger(vwidth) || !positiveInteger(vheight)) return null,"INVALID_MODEL";
+                stream.vwidth,stream.vheight = vwidth,vheight;
+            }
+
+            var bitrate = wire.bitrate;
+            if(bitrate !== null){
+                if(!positiveInteger(bitrate)) return null,"INVALID_MODEL";
+                stream.bitrate = bitrate;
+            }
+
+            model.streams[i] = stream;
+            sources[id] = wire.media;
+        }
+        return {
+            model=model;
+            resolveSource=function(streamId){
+                return normalizeSource(sources[[streamId]],userAgent);
+            }
+        };
+    };
+
+    var validateSource = function(source,userAgent){
+        if(type(source) != "table" || source.userAgent !== userAgent) return null,"INVALID_SOURCE";
+        // Use the same strict checks for both the default and custom mappers.
+        var normalized,err = normalizeSource({
+            url=source.url;size=source.size;etag=source.etag;expires_at=source.expiresAt;
+            headers=source.headers;referer=source.referer;proxy=source.proxy;
+            max_redirects=source.maxRedirects;connect_timeout=source.connectTimeout;
+            request_timeout=source.requestTimeout;receive_timeout=source.receiveTimeout
+        },userAgent);
+        if(!normalized) return null,err;
+        if(source.key !== null && (type(source.key) != "string" || #source.key != 16)) return null,"INVALID_SOURCE";
+        return true;
+    };
+
+    var validateMapped = function(clipId,mapped){
+        if(type(mapped) != "table" || type(mapped.model) != "table") return null,"INVALID_MODEL";
+        if(mapped.resolveSource !== null){
+            if(type(mapped.resolveSource) != "function") return null,"INVALID_MODEL";
+        }
+        elseif(type(mapped.sources) != "table") return null,"INVALID_MODEL";
+        var model = mapped.model;
+        if(model.version !== 1 || model.clipId !== clipId || !nonEmptyString(model.title)
+            || !..table.isArrayLike(model.streams)) return null,"INVALID_MODEL";
+
+        var count = ..table.len(model.streams);
+        if(count < 1 || count > 64) return null,"INVALID_MODEL";
+        var seen = {};
+        for(i=1,count){
+            var stream = model.streams[i];
+            if(type(stream) != "table" || !validId(stream.id) || seen[stream.id]
+                || !nonEmptyString(stream.mimeType) || !nonEmptyString(stream.codec_type)) return null,"INVALID_MODEL";
+            seen[stream.id] = true;
+            // Metadata is checked for every candidate; source work is selected-only.
+        }
+        return true;
+    };
+
+    var cloneSource = function(source){
+        var copy = {
+            url=source.url;
+            size=source.size;
+            etag=source.etag;
+            expiresAt=source.expiresAt;
+            headers=..table.assign({},source.headers);
+            userAgent=source.userAgent;
+            referer=source.referer;
+            maxRedirects=source.maxRedirects;
+            proxy=source.proxy;
+            connectTimeout=source.connectTimeout;
+            requestTimeout=source.requestTimeout;
+            receiveTimeout=source.receiveTimeout
+        };
+        if(source.key !== null) copy.key = source.key;
+        return copy;
+    };
+
+    create = function(options){
+        if(type(options) != "table") return null,"INVALID_PROVIDER";
+        var profile = options.profile;
+        if(type(profile) != "table" || type(profile.buildPlayback) != "function"
+            || type(profile.buildHeaders) != "function" || type(profile.userAgent) != "string") return null,"INVALID_PROFILE";
+
+        var fetch = options.fetch;
+        if(type(fetch) != "function") return null,"INVALID_PROVIDER";
+        var mapper = options.mapResponse;
+        if(mapper === null) mapper = mapWireResponse;
+        if(type(mapper) != "function") return null,"INVALID_PROVIDER";
+        var openSource = options.openSource;
+        if(openSource !== null && type(openSource) != "function") return null,"INVALID_PROVIDER";
+        var requestHeaders = options.requestHeaders;
+
+        var prepare = function(clipId,streamId){
+            if(!validId(clipId) || (streamId !== null && !validId(streamId))) return null,"INVALID_ID";
+
+            var fields,fieldsErr = profile.buildPlayback({clip_id=clipId;request_kind="playback"});
+            if(!fields) return null,safeError(fieldsErr);
+            var headers,headersErr = profile.buildHeaders(requestHeaders);
+            if(!headers) return null,safeError(headersErr);
+
+            var request = {
+                clipId=clipId;
+                profileId=profile.id;
+                fields=fields;
+                headers=headers;
+                userAgent=profile.userAgent
+            };
+            var callOk,raw,fetchErr = call(fetch,null,request);
+            if(!callOk) return null,"PROVIDER_UNAVAILABLE";
+            if(!raw) return null,safeError(fetchErr);
+
+            var mapOk,mapped,mapErr = call(mapper,null,clipId,raw,profile.userAgent);
+            if(!mapOk) return null,"PROVIDER_UNAVAILABLE";
+            if(!mapped) return null,safeError(mapErr);
+            var mappedOk,mappedErr = validateMapped(clipId,mapped);
+            if(!mappedOk) return null,safeError(mappedErr);
+
+            var model = mapped.model;
+            var resolver = ..hongguo.playback.resolver.create(function(id){
+                return id === clipId ? model : null;
+            });
+            var pick,pickErr = resolver.resolve(clipId,streamId);
+            if(!pick) return null,safeError(pickErr);
+
+            var source,sourceErr;
+            if(mapped.resolveSource){
+                var sourceOk;
+                sourceOk,source,sourceErr = call(mapped.resolveSource,null,pick.streamId);
+                if(!sourceOk) return null,"SOURCE_UNAVAILABLE";
+            }
+            else source = mapped.sources[[pick.streamId]];
+            if(!source) return null,safeError(sourceErr : "INVALID_SOURCE");
+            var sourceOk,sourceCheckErr = validateSource(source,profile.userAgent);
+            if(!sourceOk) return null,safeError(sourceCheckErr);
+            return {
+                clipId=pick.clipId;
+                title=pick.title;
+                streamId=pick.streamId;
+                mimeType=pick.mimeType;
+                codec_type=pick.codec_type;
+                quality=pick.quality;
+                mediaInfo=pick.mediaInfo;
+                source=cloneSource(source)
+            };
+        };
+
+        // Legacy host convenience, potentially eager. Native playerController
+        // must instead use prepare() -> host session.prepareClip() and return
+        // that transaction; this projection intentionally has no lifecycle methods.
+        var open = function(clipId,streamId){
+            if(type(openSource) != "function") return null,"INVALID_PROVIDER";
+            var prepared,prepareErr = prepare(clipId,streamId);
+            if(!prepared) return null,prepareErr;
+
+            var callOk,opened,openErr = call(openSource,null,prepared.source,{
+                clipId=prepared.clipId;
+                title=prepared.title;
+                streamId=prepared.streamId;
+                codec_type=prepared.codec_type;
+                quality=prepared.quality
+            });
+            if(!callOk || !opened) return null,safeError(openErr);
+            if(opened.errorCode) return null,safeError(opened.errorCode);
+            if(type(opened.url) != "string" || !#opened.url) return null,"SOURCE_UNAVAILABLE";
+
+            // This is a HOST-ONLY handoff, not a browser/public state object.
+            // The final player URL is retained; source credentials are not.
+            // Only playerController.getPlaybackState() is exported to the UI.
+            return {
+                clipId=prepared.clipId;
+                title=prepared.title;
+                streamId=prepared.streamId;
+                mimeType=prepared.mimeType;
+                codec_type=prepared.codec_type;
+                quality=prepared.quality;
+                url=opened.url;
+                token=opened.token;
+                generation=opened.generation;
+                size=opened.size;
+                sampleCount=opened.sampleCount
+            };
+        };
+
+        return {
+            prepare=prepare;
+            open=open
+        };
+    };
+
+    // Exposed for unit tests and for a future provider-specific mapper to use
+    // as a reference contract; production code should pass an explicit mapper
+    // when the authorized wire field names differ.
+    mapWireResponse = mapWireResponse;
+}
+
+/**intellisense()
+hongguo.playback.authorizedProvider = Host-only Provider adapter with metadata-first selection and selected-only source preparation. prepare/open are private; only the playerController state projection belongs in JS.\n
+hongguo.playback.authorizedProvider.create(.(options) = Create a host-only Provider. mapResponse(clipId,raw,userAgent) returns {model,resolveSource(streamId)} or legacy {model,sources}. Only the selected source is resolved/validated. Native controller uses prepare() then host session.prepareClip(); openSource/open() is an eager legacy convenience, not a transaction. Never export prepare()/open() directly to JS.\n
+end intellisense**/

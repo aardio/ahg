@@ -1,0 +1,274 @@
+/*
+SPDX-License-Identifier: Apache-2.0
+Narrow port of openhongguo protocol/{request,parse,codes}.go and sdk/catalog.go.
+Modified 2026-11-26. Search + detail/episode catalog only, no playback yet.
+No automatic registration, device refresh, retries, account tokens or redirect.
+Import base-library users before extensions (crypt / JSON initialize namespaces).
+*/
+
+import hongguo.protocol.openRegistration;
+import hongguo.protocol.openSign.request;
+import JSON.strict;
+import crypt.protectData;
+import fsys.file;
+import inet.whttp;
+namespace hongguo.protocol.openCatalog {
+    var reg=..hongguo.protocol.openRegistration;
+    var origin="https://api5-normal-sinfonlinea.fqnovel.com";
+    var maxBytes=4*1024*1024;
+    var validId=lambda(s) type(s)=="string" && ..string.match(s,"^[1-9][0-9]{3,24}$");
+    var text=function(s){ if(type(s)!="string") return ""; return ..string.trim(s); };
+    var idText=function(v){
+        if(type(v)=="number" && v>0 && v<=9007199254740991 && v==..math.floor(v)) v=tostring(v);
+        if(validId(v)) return v;
+    };
+    var cookieValue=function(v){
+        if(type(v)!="string"||#v>16384) return false;
+        for(i=1;#v) if(v[i]<=32||v[i]>=127||v[i]==59) return false;
+        return true;
+    };
+    validateGuest=function(profile){
+        var ok,err=reg.validateProfile(profile);
+        if(!ok) return null,err;
+        if(!validId(profile.device_id_str)||!validId(profile.install_id_str)) return null,"NO_GUEST_IDENTITY";
+        if(!#profile.ttreq||!cookieValue(profile.ttreq)) return null,"GUEST_TICKET_MISSING";
+        for(_,k in ["store_region","store_region_src"]){
+            if(profile[k]!==null && !cookieValue(profile[k])) return null,"INVALID_PROFILE";
+        }
+        return true;
+    };
+    defaultProfilePath=lambda() ..io.appData("aar-hongguo/anonymous-profile.dpapi");
+    decodeProfile=function(sealed){
+        var plain=..crypt.protectData.decrypt(sealed,false,1);
+        if(!plain) return null,"PROFILE_DECRYPT_FAILED";
+        var state=..JSON.strict.tryParse(..raw.tostring(plain),{largeIntegers="string";maxBytes=65536});
+        if(type(state)!="table"||state.phase!="ready") return null,"PROFILE_NOT_READY";
+        var ok,err=validateGuest(state.profile);
+        if(!ok) return null,err;
+        return state.profile;
+    };
+    loadProfile=function(path){
+        if(path===null)path=defaultProfilePath();
+        path=..io.fullpath(path);
+        var attr=::Kernel32.GetFileAttributesW(path);
+        if(attr===-1){
+            var code=::Kernel32.GetLastError();
+            if(code===2 || code===3)return null,"PROFILE_NOT_READY";
+            return null,"PROFILE_READ_FAILED";
+        }
+        if(attr & 0x410)return null,"PROFILE_READ_FAILED";
+        var file=..fsys.file(path,"r",7);if(!file)return null,"PROFILE_READ_FAILED";
+        var size=file.size(),sealed;
+        if(size && size<=128*1024)sealed=file.read(size);
+        file.close();
+        if(size===0 || size>128*1024)return null,"INVALID_PROFILE";
+        if(!sealed || #sealed!==size)return null,"PROFILE_READ_FAILED";
+        return decodeProfile(sealed);
+    };
+    devicePairs=function(profile){
+        var ok,err=validateGuest(profile);
+        if(!ok) return null,err;
+        var d=profile.device,kind="phone",pad="0";
+        if(d.pad){ kind="pad";pad="1"; }
+        return [["iid",profile.install_id_str],["device_id",profile.device_id_str],["ac","wifi"],["channel",d.channel],
+            ["aid","8662"],["app_name","novelread"],["cdid",profile.cdid],["version_code","73932"],["version_name",profile.appVersion],
+            ["device_platform","android"],["os","android"],["ssmix","a"],["device_type",d.model],["device_brand",d.brand],["language","zh"],
+            ["os_api",tostring(d.os_api)],["os_version",d.os_version],["manifest_version_code","73932"],["resolution",d.resolution],["dpi",tostring(d.dpi)],
+            ["update_version_code","73932"],["host_abi","arm64-v8a"],["dragon_device_type",kind],["pv_player","73932"],["compliance_status","0"],
+            ["need_personal_recommend","1"],["player_so_load","1"],["is_android_pad_screen",pad],["openudid",profile.openudid]];
+    };
+    buildRequest=function(signer,profile,kind,value,count,offset,nowMillis,entropy){
+        var pairs,err=devicePairs(profile);
+        if(!pairs) return null,err;
+        if(nowMillis===null) nowMillis=..time.stamp();
+        var path,body;
+        var method="GET";
+        if(kind=="search"){
+            if(type(value)!="string"||!#..string.trim(value)||#value>300) return null,"INVALID_QUERY";
+            for(i=1;#value) if(value[i]<32 || value[i]==127) return null,"INVALID_QUERY";
+            if(count===null) count=20;
+            if(offset===null) offset=0;
+            if(type(count)!="number"||count<1||count>50||count!=..math.floor(count)||type(offset)!="number"||offset<0||offset>10000||offset!=..math.floor(offset)) return null,"INVALID_QUERY";
+            path="/reading/bookapi/search/tab/v";
+            ..table.append(pairs,[["query",value],["tab_type","11"],["count",tostring(count)],["offset",tostring(offset)],
+                ["use_correct","true"],["bookshelf_search_plan","4"],["search_source","1"],["tab_name","feed"],["bookstore_tab","16"],["user_is_login","0"]]);
+        } elseif(kind=="series"){
+            if(!validId(value)) return null,"INVALID_SERIES_ID";
+            path="/novel/player/video_detail/v1/";method="POST";
+            // Exact bytes signed are the exact bytes transmitted; Go map key order.
+            body=`{"biz_param":{"caller_scene":"single_col","detail_page_version":0,"from_video_id":"","need_all_video_definition":false,"need_mp4_align":false,"source":4,"video_id_type":1},"series_id":`++..JSON.stringify(value)++"}";
+        } else return null,"INVALID_ACTION";
+        var signed;
+        signed,err=signer.sign(pairs,nowMillis,profile.device_id_str,body,entropy);
+        if(!signed) return null,err;
+        var h=signed.headers;
+        h["User-Agent"]=reg.userAgent(profile.device);
+        h["x-ss-dp"]="8662"; h.lc="101";h["Accept-Encoding"]="identity";
+        var random=..crypt.random(4);
+        if(!random) return null,"RANDOM_FAILED";
+        h["x-reading-request"]=tostring(nowMillis)++"-"++(..hongguo.protocol.openSign.bits.readLE(random,0)&0x7fffffff);
+        h.Cookie="passport_csrf_token=; passport_csrf_token_default=; store-region="++(profile.store_region:"")
+            ++"; store-region-src="++(profile.store_region_src:"")++"; install_id="++profile.install_id_str++"; ttreq="++profile.ttreq;
+        return {url=origin++path++"?"++signed.query;method=method;headers=h;body=body};
+    };
+    var send=function(req){
+        var http=..inet.whttp(req.headers["User-Agent"],"IE");
+        http.ignoreCertErrors(false); http.setTimeouts(10000,15000,15000);
+        if(!http.beginRequest(req.url,req.method)){ http.close();return null,"NETWORK_ERROR"; }
+        http.disableCookies();http.disableRedirects();http.disable(4/*_WINHTTP_DISABLE_AUTHENTICATION*/);
+        http.writeHeader(req.headers);
+        var sent,status=http.send(req.body);
+        if(!sent){ http.close();return null,"NETWORK_ERROR"; }
+        var headers=http.readHeaderList();
+        var chunks=[],total=0;
+        for(chunk,size in http.eachRead(16384)){
+            total+=#chunk;
+            if(total>maxBytes){ http.close();return null,"RESPONSE_TOO_LARGE"; }
+            ..table.push(chunks,chunk);
+        }
+        var readError=http.lastReadErrCode;
+        http.close();
+        if(readError) return null,"NETWORK_ERROR";
+        var encoding=headers[["content-encoding"]][[1]];
+        if(encoding && encoding!="identity") return null,"UNSUPPORTED_CONTENT_ENCODING";
+        // Whitelist only framing metadata. Never return Set-Cookie/trace IDs or
+        // request data as diagnostics. Empty success is not evidence of a ban.
+        return {status=status;body=..string.join(chunks);
+            contentLength=tonumber(headers[["content-length"]][[1]]);
+            contentType=headers[["content-type"]][[1]];
+            contentEncoding=encoding;readComplete=true};
+    };
+    // Host-only shared bounded transport for catalog and V5 playback.
+    // Requests must be constructed by the protocol modules, never by webpage input.
+    sendRequest=send;
+    var errors={
+        [100]="RATE_LIMITED";[101143]="RATE_LIMITED";[101144]="RATE_LIMITED";[1000003]="RATE_LIMITED";
+        [4001]="AUTHENTICATION_REQUIRED";[101108]="AUTHENTICATION_REQUIRED";[101123]="AUTHENTICATION_REQUIRED";
+        [101009]="ACCESS_DENIED";[101141]="ACCESS_DENIED";[101115]="ACCESS_DENIED";
+        [111]="CHALLENGE_REQUIRED";[112]="CLIENT_REJECTED";[110]="CLIENT_REJECTED";
+        [263175]="DEVICE_REJECTED";[263176]="DEVICE_REJECTED";[101]="END_OF_LIST";
+        [100103]="INVALID_REQUEST";[4000]="INVALID_REQUEST";[101142]="INVALID_REQUEST"
+    };
+    decodeResponse=function(status,body){
+        if(status==401||status==403) return null,"AUTHENTICATION_REQUIRED";
+        if(status==429) return null,"RATE_LIMITED";
+        if(type(status)!="number") return null,"NETWORK_ERROR";
+        if(status>=300&&status<400) return null,"REDIRECT_REFUSED";
+        if(status<200||status>=300) return null,"HTTP_ERROR";
+        if(type(body)!="string"||!#..string.trim(body)) return null,"EMPTY_RESPONSE";
+        if(#body>maxBytes) return null,"RESPONSE_TOO_LARGE";
+        var data=..JSON.strict.tryParse(body,{largeIntegers="string";maxBytes=maxBytes;maxDepth=96});
+        if(type(data)!="table"||..table.isArray(data)) return null,"INVALID_RESPONSE";
+        for(_,code in [data.code,data.status_code,data[["BaseResp"]][["StatusCode"]]]){
+            if(code===null) continue;
+            var n=tonumber(code);
+            if(n===null) return null,"INVALID_RESPONSE";
+            if(n!=0){
+                var err=errors[n];
+                if(!err && n>=101000 && n<101200) err="CONTENT_UNAVAILABLE";
+                return null,err:"SERVICE_REJECTED",n;
+            }
+        }
+        return data;
+    };
+    parseSearch=function(data){
+        if(!..table.isArray(data[["search_tabs"]])) return null,"INVALID_RESPONSE";
+        var items=[],seen={},hasMore=false,nextOffset=0;
+        var add=function(id,title,description,count){
+            id=idText(id);title=text(title);
+            if(!id||!#title||seen[id]) return false;
+            seen[id]=true;
+            ..table.push(items,{id=id;title=title;description=text(description);episodeCount=tonumber(count):0});
+            return true;
+        };
+        for(_,tab in data.search_tabs){
+            if(tab[["tab_type"]]!=11) continue;
+            hasMore=!!tab.has_more;nextOffset=tonumber(tab.next_offset):0;
+            for(_,row in tab[["data"]]){
+                var videos=row[["video_data"]];
+                if(type(videos)=="table" && !..table.isArray(videos)) videos=[videos];
+                for(_,v in videos){
+                    var detail=v[["video_detail"]];
+                    if(add(v[["series_id"]],detail[["series_title"]],detail[["series_intro"]],detail[["episode_cnt"]])) continue;
+                    for(_,card in detail[["video_detail_list"]]){
+                        var cid=idText(card[["series_id_str"]]):idText(card[["series_id"]]);
+                        add(cid,card[["series_title"]],card[["series_intro"]],card[["episode_cnt"]]);
+                    }
+                }
+            }
+        }
+        // A syntactically successful empty result isn't proof of an access limit.
+        return {items=items;hasMore=hasMore;nextOffset=nextOffset};
+    };
+    parseSeries=function(data){
+        var v=data[["data"]][["video_data"]];
+        if(type(v)!="table") return null,"INVALID_RESPONSE";
+        var id=idText(v.series_id_str):idText(v.series_id),title=text(v.series_title);
+        if(!id||!#title||! ..table.isArray(v.video_list)) return null,"INVALID_RESPONSE";
+        var payType=tonumber(v[["pay_info"]][["pay_type"]]):0;
+        if(payType!=0) return null,"PAYMENT_REQUIRED";
+        if((tonumber(v[["age_gate_info"]][["age_gate"]]):0)!=0) return null,"ACCESS_RESTRICTED";
+        var shift=0;
+        for(_,e in v.video_list){
+            var n=e[["vid_index"]];
+            if(type(n)!="number"||n<0||n!=..math.floor(n)) return null,"INVALID_RESPONSE";
+            if(n==0) shift=1;
+        }
+        var sharedTitle=(#v.video_list>1),firstTitle=text(v.video_list[[1]][["title"]]);
+        for(_,e in v.video_list) if(text(e[["title"]])!==firstTitle) sharedTitle=false;
+        var episodes=[],seen={},numbers={};
+        for(_,e in v.video_list){
+            var eid=idText(e[["vid"]]),number=e.vid_index+shift;
+            if(!eid||number<1||seen[eid]||numbers[number]) return null,"INVALID_RESPONSE";
+            var sid=idText(e[["series_id"]]):id;
+            if(sid!==id) return null,"SERIES_MISMATCH";
+            seen[eid]=true;numbers[number]=true;
+            var episodeTitle=text(e.title);
+            if(!#episodeTitle||episodeTitle===text(v.series_intro)||sharedTitle) episodeTitle="第"++number++"集";
+            ..table.push(episodes,{id=eid;seriesId=id;number=number;title=episodeTitle;duration=tonumber(e.duration):0;
+                playable=!e.disable_play;vertical=!!e.vertical});
+        }
+        ..table.sort(episodes,lambda(next) owner.number<next.number);
+        return {id=id;title=title;description=text(v.series_intro);episodeCount=tonumber(v.episode_cnt):#episodes;episodes=episodes};
+    };
+    create=function(profile,options){
+        var ok,err=validateGuest(profile);
+        if(!ok) return null,err;
+        profile=..table.clone(profile);
+        if(options===null) options={};
+        var signer=options.signer;
+        if(!signer){ signer,err=..hongguo.protocol.openSign.request.create(); if(!signer) return null,err; }
+        var transport=options.transport:send,clock=options.clock:..time.stamp;
+        var requests=0;
+        var request=function(kind,value,count,offset){
+            var req,e=buildRequest(signer,profile,kind,value,count,offset,clock());
+            if(!req) return null,e,{networkRequests=0};
+            requests++;
+            var response;
+            response,e=transport(req);
+            if(!response) return null,e:"NETWORK_ERROR",{networkRequests=1};
+            var info={networkRequests=1;httpStatus=response.status;responseBytes=#response.body;
+                contentLength=response.contentLength;contentType=response.contentType;
+                contentEncoding=response.contentEncoding;readComplete=response.readComplete};
+            var data,code;
+            data,e,code=decodeResponse(response.status,response.body);
+            info.serviceCode=code;
+            if(!data) return null,e,info;
+            var result;
+            if(kind=="search") result,e=parseSearch(data);
+            else result,e=parseSeries(data);
+            if(result && kind=="series" && result.id!==value) return null,"SERIES_MISMATCH",info;
+            return result,e,info;
+        };
+        return {
+            search=function(keyword,count,offset){ return request("search",keyword,count,offset); };
+            getSeries=function(seriesID){ return request("series",seriesID); };
+            getStats=function(){return {requests=requests;automaticRetries=0;registrationRequests=0};}
+        };
+    };
+}
+/**intellisense()
+hongguo.protocol.openCatalog.loadProfile(.(path) = Load existing DPAPI guest identity only. Never registers or refreshes. Host-only.\n
+hongguo.protocol.openCatalog.create(.(profile,options) = Native anonymous catalog client: search(keyword,count,offset), getSeries(id). One request per call; no EXE/JS dependency.\n
+hongguo.protocol.openCatalog.buildRequest(.(signer,profile,kind,value,count,offset,nowMillis,entropy) = Host-only private request construction; must not export to UI.\n
+end intellisense**/

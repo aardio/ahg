@@ -1,0 +1,13 @@
+/*
+Preserve the existing NavigateToString / explicit-export boundary. No local HTTP server.
+*/
+
+namespace hongguo.app.shellPage {
+    load=function(){
+        var html=assert(..string.load("/res/shell/index.html"));
+        var css=assert(..string.load("/res/shell/home.css")) ++ '\n' ++ assert(..string.load("/res/shell/pages.css")) ++ '\n' ++ assert(..string.load("/res/shell/shell.css"));
+        html=..string.replaceLiteral(html,"/* SHELL_STYLE */",css);
+        var js=assert(..string.load("/res/shell/shell.js"));
+        return (..string.replaceLiteral(html,"/* SHELL_SCRIPT */",js));
+    };
+}

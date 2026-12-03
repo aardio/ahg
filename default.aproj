@@ -1,0 +1,11 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<project ver="10" name="红果桌面客户端" libEmbed="true" icon="app.ico" ui="win" output="Hongguo.exe" FileDescription="红果桌面客户端" ProductName="红果桌面客户端" InternalName="Hongguo" FileVersion="1.5.0.1" ProductVersion="1.5.0.1" publishDir="/dist/" dstrip="false" local="false" ignored="false" CompanyName="aardio" LegalCopyright="Copyright (C)  aardio 2026">
+	<file name="main.aardio" path="main.aardio" comment="main.aardio"/>
+	<folder name="界面资源" path="res\shell" embed="true" local="false" ignored="false">
+		<file name="index.html" path="res\shell\index.html"/>
+		<file name="home.css" path="res\shell\home.css"/>
+		<file name="pages.css" path="res\shell\pages.css"/>
+		<file name="shell.css" path="res\shell\shell.css"/>
+		<file name="shell.js" path="res\shell\shell.js"/>
+	</folder>
+</project>

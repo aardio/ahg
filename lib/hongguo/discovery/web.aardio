@@ -1,0 +1,130 @@
+/* Public website discovery. No cookies, identity, JavaScript, retries or App fallback. */
+import hongguo.protocol.openCatalog;
+import hongguo.discovery.model;
+namespace hongguo.discovery.web {
+    var m=..hongguo.discovery.model;
+    parseRouterData=function(body){
+        if(type(body)!="string" || #body>4*1024*1024)return null,"INVALID_RESPONSE";
+        var pos=..string.indexOf(body,"_ROUTER_DATA");
+        if(!pos)return null,"NO_ROUTER_DATA";
+        pos+=#"_ROUTER_DATA";
+        while(pos<=#body && ..string.find(body[[pos]],"\s"))pos++;
+        if(body[pos]!=61)return null,"INVALID_ROUTER_DATA";
+        pos++;
+        while(pos<=#body && ..string.find(body[[pos]],"\s"))pos++;
+        if(body[pos]!=123)return null,"INVALID_ROUTER_DATA";
+        var start=pos,depth=0,quoted=false,escaped=false;
+        for(i=start;#body){
+            var b=body[i];
+            if(quoted){
+                if(escaped)escaped=false;
+                elseif(b==92)escaped=true;
+                elseif(b==34)quoted=false;
+            }
+            elseif(b==34)quoted=true;
+            elseif(b==123 || b==91)depth++;
+            elseif(b==125 || b==93){
+                depth--;
+                if(depth==0){
+                    var root=..JSON.strict.tryParse(..string.slice(body,start,i),{largeIntegers="string";maxBytes=4*1024*1024;maxDepth=96});
+                    if(type(root)=="table")return root;
+                    return null,"INVALID_ROUTER_DATA";
+                }
+            }
+        }
+        return null,"INVALID_ROUTER_DATA";
+    };
+    var cards=function(rows,source){
+        var out=[];
+        if(!..table.isArray(rows))return out;
+        for(_,v in rows){var c=m.card(v,source);if(c)..table.push(out,c);}
+        return m.unique(out);
+    };
+    parseHome=function(root){
+        var page=root[["loaderData"]][["page"]];
+        if(!..table.isArray(page[["homeSections"]]) || !..table.isArray(page[["bannerList"]]))return null,"INVALID_RESPONSE";
+        var sections=[],all=[];
+        var banners=cards(page.bannerList,"web.home.banner");
+        ..table.append(all,banners);
+        for(_,s in page.homeSections){
+            var items=cards(s[["video_list"]],"web.home.section");
+            ..table.push(sections,{id=m.text(s[["tab_type"]]);name=m.text(s[["tab_name"]]);items=items});
+            ..table.append(all,items);
+        }
+        return {source="web.home";banners=banners;sections=sections;items=m.unique(all);paginationSupported=false};
+    };
+    var content=function(root,key){
+        var found;
+        // Inspect route records only, not arbitrary nested records or related cards.
+        for(_,route in root[["loaderData"]]){
+            if(type(route[["content"]])=="table" && route.content[[key]]!==null){
+                if(found)return null,"AMBIGUOUS_RESPONSE";
+                found=route.content;
+            }
+        }
+        if(!found)return null,"INVALID_RESPONSE";
+        return found;
+    };
+    parseRank=function(root){
+        var c,e=content(root,"rankList");if(!c)return null,e;
+        if(!..table.isArray(c.rankList))return null,"INVALID_RESPONSE";
+        return {source="web.rank.hot";items=cards(c.rankList,"web.rank.hot");paginationSupported=false};
+    };
+    parseSeries=function(root,sid){
+        var page=root[["loaderData"]][["detail_page"]];
+        var detail=page[["seriesDetail"]];
+        var card=m.card(detail,"web.series");
+        if(!card)return null,"INVALID_RESPONSE";
+        if(card.id!==sid)return null,"SERIES_MISMATCH";
+        var social=page[["seriesSocialInfo"]];
+        card.social={scope="series";countAccuracy="website-display";
+            favorites=m.count(social[["series_favorite_count"]]);likes=m.count(social[["series_like_count"]]);
+            rating=tonumber(social[["rating"]]);ratingCount=m.count(social[["rating_count"]]);
+            reviewCount=m.count(social[["reviews"]][["total_count"]]);rankLabel=m.text(social[["rank_label"]])};
+        card.heatText=m.text(social[["hot_score_data"]][["text"]]);
+        card.reviews=[];
+        for(_,v in social[["reviews"]][["reviews"]]){
+            if(type(v[["content"]])!="string" || !#v.content)continue;
+            ..table.push(card.reviews,{text=v.content;author=m.text(v.user_name);avatar=m.image(v.user_avatar);
+                rating=m.count(v.rating);likes=m.count(v.digg_count);created=m.count(v.create_time);
+                source="web.series.review"});
+        }
+        card.reviewsPaginationSupported=false;
+        return card;
+    };
+    create=function(options){
+        if(options===null)options={};
+        var send=options.transport:..hongguo.protocol.openCatalog.sendRequest,requests=0;
+        var get=function(path,parser,sid){
+            requests++;
+            var r,e=send({url="https://hongguoduanju.com"++path;method="GET";headers={
+                ["User-Agent"]="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/130.0.0.0 Safari/537.36";
+                ["Accept-Encoding"]="identity";Accept="text/html"}});
+            var diag={networkRequests=1;httpStatus=r[["status"]];responseBytes=#r[["body"]]};
+            if(!r)return null,e:"NETWORK_ERROR",diag;
+            if(r.status==401 || r.status==403)return null,"AUTHENTICATION_REQUIRED",diag;
+            if(r.status==429)return null,"RATE_LIMITED",diag;
+            if(r.status>=300 && r.status<400)return null,"REDIRECT_REFUSED",diag;
+            if(r.status!=200)return null,"HTTP_ERROR",diag;
+            var root;root,e=parseRouterData(r.body);if(!root)return null,e,diag;
+            var page;page,e=parser(root,sid);return page,e,diag;
+        };
+        return {
+            getHome=function(){return get("/",parseHome);};
+            getHotRank=function(){return get("/rank/hot-drama",parseRank);};
+            getSeries=function(sid){
+                if(!m.id(sid) || type(sid)!="string")return null,"INVALID_SERIES_ID",{networkRequests=0};
+                return get("/detail?series_id="++sid,parseSeries,sid);
+            };
+            getStats=function(){return {requests=requests;automaticRetries=0;usesIdentity=false};}
+        };
+    };
+}
+/*****intellisense()
+hongguo.discovery.web.create() = 创建官网公开内容客户端；构造不联网\n!hg_web_discovery.
+!hg_web_discovery.getHome() = 官网首页轮播、分区、去重卡片；不等于 App 个性化推荐
+!hg_web_discovery.getHotRank() = 官网热播榜当前批次，不推测网页分页协议
+!hg_web_discovery.getSeries(seriesId) = 官网公开剧集卡片及展示指标，不返回预览目录充当全集
+!hg_web_discovery.getStats() = 请求统计
+hongguo.discovery.web.parseRouterData(html) = 仅解析内嵌严格 JSON，不执行网页 JavaScript
+end intellisense*****/

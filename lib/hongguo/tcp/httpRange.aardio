@@ -1,0 +1,14 @@
+import wsock.tcp.httpRange;
+namespace hongguo.tcp.httpRange {
+    // Retain the project's MP4 default; transport is entirely public.
+    serveBuffer=function(response,request,data,contentType="video/mp4"){
+        return ..wsock.tcp.httpRange.serveBuffer(response,request,data,contentType);
+    };
+    serveView=function(response,request,view,contentType="video/mp4",isCancelled){
+        return ..wsock.tcp.httpRange.serveView(response,request,view,contentType,isCancelled);
+    };
+}
+
+/**intellisense()
+hongguo.tcp.httpRange = MP4-default project wrapper for wsock.tcp.httpRange.
+end intellisense**/

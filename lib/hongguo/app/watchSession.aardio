@@ -1,0 +1,114 @@
+/* Host-only playback observations -> local watch facts. No UI/mpv/network dependency. */
+import string.uuid;
+namespace hongguo.app.watchSession {
+    var finite=function(v){return type(v)=="number" && v>=0 && v<=9007199254740991;};
+    create=function(store,options){
+        if(type(store)!="table"||type(store[["record"]])!="function"||type(store[["getResume"]])!="function")return null,"INVALID_STORE";
+        if(options===null)options={};if(type(options)!="table")return null,"INVALID_OPTIONS";
+        var interval=options.checkpointMs;if(interval===null)interval=10000;
+        if(!finite(interval)||interval>60000)return null,"INVALID_OPTIONS";
+        var clock=options.clock;if(clock===null)clock=..time.tick;
+        if(type(clock)!="function")return null,"INVALID_OPTIONS";
+        var prefix=..string.uuid(),serial=0,active,closed=false,busy=false;
+        var now=function(){var n=clock();if(!finite(n))return null,"INVALID_CLOCK";return n;};
+        var state=function(){
+            if(!active)return {active=false;closed=closed};
+            return {active=true;closed=closed;watchId=active.id;seriesId=active.seriesId;episodeId=active.episodeId;
+                ready=active.ready;completed=active.completed;sequence=active.sequence;hasSample=active.position!==null};
+        };
+        var persist=function(ended){
+            if(!active||active.completed||active.position===null)return {saved=false};
+            if(!ended && active.position===active.savedPosition && active.duration===active.savedDuration)return {saved=false};
+            var t,code=now();if(t===null)return null,code;
+            var entry,err=store.record(active.seriesId,active.episodeId,active.position,active.duration,ended);
+            if(!entry)return null,err;
+            active.savedAt=t;active.savedPosition=entry.position;active.savedDuration=entry.duration;
+            if(ended)active.completed=true;
+            return {saved=true;completed=entry.completed};
+        };
+        var guarded=function(fn,...){
+            if(closed)return null,"SERVICE_CLOSED";if(busy)return null,"BUSY";
+            busy=true;var ran,value,code=call(fn,null,...);busy=false;
+            if(!ran)return null,"WATCH_OPERATION_FAILED";
+            return value,code;
+        };
+        var api={
+            begin=function(sid,eid){return guarded(function(){
+                // Only call after the media transaction ACK. Merely preparing or
+                // rejecting a candidate must never create a watch record.
+                var resume,err=store.getResume(sid,eid);if(!resume)return null,err;
+                if(active&&active.ready&&!active.completed&&active.position!==null){
+                    var saved; saved,err=persist(false);if(!saved)return null,err;
+                }
+                serial++;
+                active={id=prefix++":"++tostring(serial);seriesId=sid;episodeId=eid;ready=false;completed=false;sequence=0};
+                var out=state();out.resume=resume;return out;
+            });};
+            observe=function(id,event){return guarded(function(){
+                if(!active||type(id)!="string"||id!==active.id)return null,"STALE_PLAYBACK";
+                if(type(event)!="table")return null,"INVALID_EVENT";
+                for(k,v in event)if(k!=="sequence"&&k!=="kind"&&k!=="position"&&k!=="duration")return null,"INVALID_EVENT";
+                var seq=event.sequence,kind=event.kind;
+                if(!finite(seq)||seq<1||seq%1!=0)return null,"INVALID_SEQUENCE";
+                if(seq<=active.sequence)return null,"STALE_EVENT";
+                if(kind!=="ready"&&kind!=="progress"&&kind!=="pause"&&kind!=="seek"&&kind!=="eof"&&kind!=="close"&&kind!=="error")return null,"INVALID_EVENT";
+                if(kind==="ready"){
+                    if(active.ready||active.completed)return null,"INVALID_EVENT";
+                    active.ready=true;active.sequence=seq;return state();
+                }
+                var terminal=kind==="close"||kind==="error";
+                if(!active.ready){
+                    if(!terminal)return null,"PLAYBACK_NOT_READY";
+                    active=null;return {active=false;saved=false};
+                }
+                if(active.completed){
+                    if(!terminal)return null,"PLAYBACK_ENDED";
+                    active=null;return {active=false;saved=false;completed=true};
+                }
+                var pos,duration=event.position,event.duration;
+                if(pos!==null||duration!==null){
+                    if(!finite(pos))return null,"INVALID_POSITION";
+                    if(!finite(duration)||!duration)return null,"INVALID_DURATION";
+                }
+                elseif(!terminal&&kind!=="eof")return null,"INVALID_EVENT";
+                var previous=..table.assign({},active);
+                if(pos!==null){active.position=..math.min(pos,duration);active.duration=duration;}
+                if(kind==="eof"&&active.position===null)return null,"PROGRESS_REQUIRED";
+                var t,clockErr=now();if(t===null){active=previous;return null,clockErr;}
+                var force=kind!=="progress";
+                var due=active.savedAt===null || t<active.savedAt || t-active.savedAt>=interval;
+                var changed=active.position!==active.savedPosition || active.duration!==active.savedDuration;
+                var result={saved=false};
+                if((force||due)&&active.position!==null&&(changed||kind==="eof")){
+                    var err;result,err=persist(kind==="eof");
+                    if(!result){active=previous;if(terminal)active=null;return null,err;}
+                }
+                active.sequence=seq;
+                if(terminal){active=null;result.active=false;}else result.active=true;
+                return result;
+            });};
+            checkpoint=function(){return guarded(function(){return persist(false);});};
+            cancel=function(){return guarded(function(){active=null;return true;});};
+            getState=function(){return guarded(state);};
+            close=function(){
+                if(closed)return true;if(busy)return null,"BUSY";
+                // Save only the last observed sample, never invent a position/EOF.
+                var result,code=persist(false);
+                active=null;closed=true;
+                if(!result)return null,code;
+                return true;
+            };
+        };
+        return api;
+    };
+}
+/*****intellisense()
+hongguo.app.watchSession.create(store,options) = 播放观察业务；独立于UI/mpv。默认10秒检查点，暂停/Seek/自然EOF/关闭强制提交
+hongguo.app.watchSession.create() = !hg_watch.
+!hg_watch_session.begin(seriesId,episodeId) = 媒体ACK之后创建代际；不记零进度，不标已看；返回watchId与续播建议
+!hg_watch_session.observe(watchId,event) = event含递增sequence与kind；ready确认本代媒体及续播已就绪后才接收进度
+!hg_watch_session.checkpoint() = 立即保存最新已观察进度，不标完成
+!hg_watch_session.cancel() = 无写入取消当前代际；迟到事件返回STALE_PLAYBACK
+!hg_watch_session.getState() = 当前代际安全状态，不含媒体URL或原生句柄
+!hg_watch_session.close() = 保存最后已观察进度后释放会话；不伪造位置或EOF
+end intellisense*****/

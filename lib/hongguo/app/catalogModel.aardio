@@ -1,0 +1,96 @@
+/* Catalog/continuation rules shared by navigation and headless services. */
+namespace hongguo.app.catalogModel {
+    validId=lambda(id) type(id)=="string" && ..string.match(id,"^[1-9][0-9]{3,24}$");
+    // Only the anonymous thumbnail forms actually observed in the public lists.
+    // Never project signed URLs, query strings, arbitrary hosts or raw cover fields.
+    publicCover=function(v){
+        if(type(v)==="string" && #v<=180 && ..string.match(v,"^https\://p[36]\-novel\.byteimg\.com/novel\-pic/[0-9a-fA-F]{16,64}~tplv\-shrink\:640\:0\.image$")) return v;
+    };
+    var text=function(v,max){if(type(v)!="string")return "";return ..string.left(v,max,true);};
+    query=function(keyword){
+        if(type(keyword)!="string" || !#..string.trim(keyword) || #keyword>300)return null,"INVALID_QUERY";
+        for(i=1;#keyword)if(keyword[i]<32 || keyword[i]==127)return null,"INVALID_QUERY";
+        return ..string.trim(keyword);
+    };
+    projectSearch=function(data){
+        var result=[];
+        for(_,v in data[["items"]]){
+            if(!validId(v[["id"]]))continue;
+            ..table.push(result,{id=v.id;title=text(v.title,256);description=text(v.description,4000);episodeCount=tonumber(v.episodeCount):0});
+            if(#result>=50)break;
+        }
+        return result;
+    };
+    projectSeries=function(data){
+        if(!validId(data[["id"]]))return null;
+        var out={id=data.id;title=text(data.title,256);description=text(data.description,8000);episodeCount=tonumber(data.episodeCount):0;episodes=[]};
+        for(_,v in data[["episodes"]]){
+            if(!validId(v[["id"]]) || v[["seriesId"]]!==out.id)continue;
+            ..table.push(out.episodes,{id=v.id;number=tonumber(v.number):0;title=text(v.title,256);duration=tonumber(v.duration):0;playable=v.playable===true});
+            if(#out.episodes>=2000)break;
+        }
+        return out;
+    };
+    episodeTitle=function(playlist,episode){return playlist.title++" 第 "++tostring(episode.number)++" 集";};
+    previousEpisode=function(playlist,currentId){
+        var current,previous;
+        for(_,v in playlist[["episodes"]])if(v.id===currentId){
+            if(current)return {kind="unavailable"};
+            current=v;
+        }
+        if(!current)return null;
+        for(_,v in playlist.episodes)if(v.number===current.number-1){
+            if(previous)return {kind="unavailable"};
+            previous=v;
+        }
+        if(!previous || !previous.playable)return {kind=current.number<=1 ? "start" : "unavailable"};
+        return {kind="previous";episode=..table.clone(previous)};
+    };
+    nextEpisode=function(playlist,currentId){
+        var current,next,maxNumber=0,0,0;
+        for(_,v in playlist[["episodes"]]){
+            if(v.id===currentId)current=v;
+            maxNumber=..math.max(maxNumber,v.number);
+        }
+        if(!current)return null;
+        for(_,v in playlist.episodes)if(v.number===current.number+1){
+            // Ambiguous numbering is not permission to select arbitrarily.
+            if(next)return {kind="unavailable"};
+            next=v;
+        }
+        if(!next || !next.playable){
+            return {kind=(!next && current.number>=maxNumber) ? "complete" : "unavailable"};
+        }
+        return {kind="next";episode=..table.clone(next)};
+    };
+    // The end of a partial directory is not proof that the season is finished.
+    isSeasonEnd=function(playlist,currentId){
+        var total=playlist[["episodeCount"]],found=false;
+        if(type(total)!=="number" || total<1 || total!==..math.floor(total))return false;
+        for(_,ep in playlist.episodes){
+            if(ep.number>total)return false;
+            if(ep.id===currentId || ep.number===total){
+                if(found || ep.id!==currentId || ep.number!==total || !ep.playable)return false;
+                found=true;
+            }
+        }
+        return found;
+    };
+    firstEpisode=function(playlist){
+        var first;
+        for(_,ep in playlist[["episodes"]])if(ep.number===1){
+            if(first)return;
+            first=ep;
+        }
+        if(first && first.playable)return first;
+    };
+}
+/*****intellisense()
+hongguo.app.catalogModel.query(keyword) = 验证并裁剪搜索词，不联网
+hongguo.app.catalogModel.projectSeries(data) = 目录白名单，最多2000集；只保留本剧集
+hongguo.app.catalogModel.nextEpisode(playlist,currentId) = next/complete/unavailable；不跳缺号/不可播集，不回绕
+hongguo.app.catalogModel.episodeTitle(playlist,episode) = 剧名 第 n 集
+hongguo.app.catalogModel.previousEpisode(playlist,currentId) = previous/start/unavailable；不跳缺号/不可播集，不回绕
+hongguo.app.catalogModel.isSeasonEnd(playlist,currentId) = 当前可播集是已知总集数对应的唯一末集
+hongguo.app.catalogModel.firstEpisode(playlist) = 仅返回目录中唯一可播放的第 1 集
+end intellisense*****/

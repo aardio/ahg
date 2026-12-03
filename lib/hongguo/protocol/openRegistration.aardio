@@ -1,0 +1,239 @@
+/*
+SPDX-License-Identifier: Apache-2.0
+aardio port of openhongguo sdk/device.go, internal/protocol/{device,register,tt_encrypt}.go.
+Modified 2026-11-26: native Windows crypto/HTTP, explicit one-shot registration,
+no account credentials, no device rotation/retry. See docs/openhongguo-port.md.
+*/
+
+import JSON;
+import crypt;
+import crypt.aes;
+import crypt.random;
+import zlib;
+import inet.whttp;
+
+namespace hongguo.protocol.openRegistration {
+    var prefix = ..string.unhex("3176c9b6d71579d7e82179c9e7cbde787b54d541bad3b15f2e8fed92293fa25a");
+    var constantBytes = ..string.unhex("4dd4c2e6b83162090e52b3c7a6733ba41cb2462b829ab58a196b39db57177524f49baf7f08e8d68d26a72e37c1a95a2f1f05a51892aef2949732b62a38aadd58");
+    var sha512Bytes = lambda(data) ..string.unhex(..crypt.sha512(data));
+    var keyIv = sha512Bytes(sha512Bytes(prefix) ++ constantBytes);
+    var uuid = function(bytes){
+        var b = ..raw.buffer(bytes);
+        b[7] = (b[7] & 0x0F) | 0x40;
+        b[9] = (b[9] & 0x3F) | 0x80;
+        var h = ..string.lower(..string.hex(b));
+        return ..string.slice(h,1,8) ++ "-" ++ ..string.slice(h,9,12) ++ "-" ++ ..string.slice(h,13,16)
+            ++ "-" ++ ..string.slice(h,17,20) ++ "-" ++ ..string.slice(h,21,32);
+    };
+    var validMillis = lambda(n) type(n)=="number" && n>=1000 && n<=4102444800000 && n==..math.floor(n);
+    var validText = function(s){
+        if(type(s)!="string" || !#s || #s>64) return false;
+        for(i=1;#s){
+            if(s[i]<32 || s[i]==127 || ..string.indexOf(";()",s[[i]])) return false;
+        }
+        return true;
+    };
+    var isUuid = lambda(s) type(s)=="string" && ..string.match(s,"^[0-9a-f]{8}\-[0-9a-f]{4}\-4[0-9a-f]{3}\-[89ab][0-9a-f]{3}\-[0-9a-f]{12}$");
+    var isServerId = lambda(s) type(s)=="string" && ..string.match(s,"^[1-9][0-9]{3,24}$");
+
+    defaultDevice = function(){
+        // Public model constants from sdk/model/device.go, not a copied guest identity.
+        return {brand="Xiaomi";model="23127PN0CC";os_version="14";os_api=34;
+            build="UKQ1.230804.001";resolution="1200*2670";dpi=460;channel="xiaomi_8662_64";pad=false};
+    };
+    validateDevice = function(d){
+        if(type(d)!="table") return null,"INVALID_DEVICE";
+        for(i,k in ["brand","model","os_version","build","resolution","channel"]){
+            if(!validText(d[[k]])) return null,"INVALID_DEVICE";
+        }
+        if(type(d.os_api)!="number" || d.os_api<=0 || d.os_api>100 || d.os_api!=..math.floor(d.os_api)
+            || type(d.dpi)!="number" || d.dpi<=0 || d.dpi>2000 || d.dpi!=..math.floor(d.dpi)
+            || (d.pad!==null && type(d.pad)!="boolean")) return null,"INVALID_DEVICE";
+        if(!..string.match(d.resolution,"^[1-9][0-9]*\*[1-9][0-9]*$")) return null,"INVALID_DEVICE";
+        return true;
+    };
+    validateProfile = function(p){
+        if(type(p)!="table" || p.schemaVersion!==1 || p.appVersion!=="7.3.9.32") return null,"INVALID_PROFILE";
+        for(i,k in ["cdid","clientudid","oaid_id","req_id"]){
+            if(!isUuid(p[[k]])) return null,"INVALID_PROFILE";
+        }
+        if(type(p.openudid)!="string" || !..string.match(p.openudid,"^[0-9a-f]{16}$")
+            || !validMillis(p.createdAtMs)) return null,"INVALID_PROFILE";
+        return validateDevice(p.device);
+    };
+    newProfile = function(device,entropy,nowMillis){
+        if(device===null) device = defaultDevice();
+        var ok,err = validateDevice(device);
+        if(!ok) return null,err;
+        if(nowMillis===null) nowMillis = ..time.stamp();
+        if(!validMillis(nowMillis)) return null,"INVALID_TIME";
+        if(entropy===null) entropy = ..crypt.random(72);
+        if(!type.isString(entropy) || #entropy!=72) return null,"INVALID_ENTROPY";
+        return {
+            schemaVersion=1;appVersion="7.3.9.32";
+            cdid=uuid(..string.slice(entropy,1,16));
+            openudid=..string.lower(..string.hex(..string.slice(entropy,17,24)));
+            clientudid=uuid(..string.slice(entropy,25,40));
+            oaid_id=uuid(..string.slice(entropy,41,56));
+            req_id=uuid(..string.slice(entropy,57,72));
+            createdAtMs=nowMillis;device=..table.clone(device)
+        };
+    };
+    userAgent = function(device){
+        var ok,err = validateDevice(device);
+        if(!ok) return null,err;
+        return "com.phoenix.read/73932 (Linux; U; Android " ++ device.os_version ++ "; zh_CN; "
+            ++ device.model ++ "; Build/" ++ device.build
+            ++ "; Cronet/TTNetVersion:8d40f833 2026-03-03 QuicVersion:21ac1950 2025-11-18)";
+    };
+    var orderedJson = function(pairs){
+        var parts = [];
+        for(i,pair in pairs) ..table.push(parts,..JSON.stringify(pair[1]) ++ ":" ++ ..JSON.stringify(pair[2]));
+        return "{" ++ ..string.join(parts,",") ++ "}";
+    };
+    buildPlaintext = function(p,nowMillis){
+        var ok,err = validateProfile(p);
+        if(!ok) return null,err;
+        if(!validMillis(nowMillis)) return null,"INVALID_TIME";
+        var d = p.device;
+        var oaid = {req_id=p.oaid_id;hw_id_version_code="0";take_ms="6";is_track_limited="false";
+            query_times="1";id=p.oaid_id;time=tostring(nowMillis-200)};
+        var header = orderedJson([
+            ["display_name","红果免费短剧"],["update_version_code",73932],["manifest_version_code",73932],
+            ["app_version_minor","7.3.9.32"],["aid",8662],["channel",d.channel],["package","com.phoenix.read"],
+            ["app_version","7.3.9.32"],["version_code",73932],["os","Android"],["os_version",d.os_version],
+            ["os_api",d.os_api],["device_model",d.model],["device_brand",d.brand],["device_manufacturer",d.brand],
+            ["cpu_abi","arm64-v8a"],["language","zh"],["timezone",8],["access","wifi"],["region","CN"],
+            ["tz_name","Asia/Shanghai"],["tz_offset",28800],["cdid",p.cdid],["openudid",p.openudid],
+            ["clientudid",p.clientudid],["ipv6_list",[]],["sim_serial_number",[]],["oaid",oaid],
+            ["oaid_may_support",true],["req_id",p.req_id],["device_platform","android"],["guest_mode",0],
+            ["is_system_app",0],["sdk_flavor","china"],["device_id","0"],["install_id","0"]
+        ]);
+        return '{"magic_tag":"ss_app_log","header":' ++ header ++ ',"_gen_time":' ++ tostring(nowMillis) ++ "}";
+    };
+    ttEncrypt = function(input){
+        if(!type.isString(input)) return null,"INVALID_PAYLOAD";
+        var aes = ..crypt.aes();
+        if(!aes.setPassword(..string.slice(keyIv,1,16)) || !aes.setInitVector(..string.slice(keyIv,17,32)))
+            return null,"CRYPTO_FAILED";
+        // crypt.aes does CBC + PKCS#7 itself; do NOT double-pad.
+        if(type(input)=="buffer") input = ..raw.tostring(input);
+        var encrypted = aes.encrypt(sha512Bytes(input) ++ input);
+        if(!encrypted) return null,"CRYPTO_FAILED";
+        return '\x74\x63\x05\x10\x00\x00' ++ prefix ++ encrypted;
+    };
+    buildBody = function(p,nowMillis){
+        var plain,err = buildPlaintext(p,nowMillis);
+        if(!plain) return null,err;
+        var gzip = ..zlib.gzCompress(plain,6,"gzip");
+        if(!gzip) return null,"COMPRESSION_FAILED";
+        var data = ..raw.buffer(gzip);
+        // Go's gzip header stores seconds little endian and OS=255.
+        ..raw.convert({INT mtime=..math.floor(nowMillis/1000)},data,4);
+        data[10] = 255;
+        return ttEncrypt(data);
+    };
+    buildRequest = function(p,nowMillis){
+        if(nowMillis===null) nowMillis = ..time.stamp();
+        var body,err = buildBody(p,nowMillis);
+        if(!body) return null,err;
+        return {
+            method="POST";
+            url="https://log5-applog-lq.fqnovel.com/service/2/device_register/?req_id=" ++ p.req_id ++ "&tt_data=a";
+            body=body;
+            headers={
+                ["User-Agent"]=userAgent(p.device);
+                ["Content-Type"]="application/octet-stream;tt-data=a";
+                ["Accept-Encoding"]="identity";
+                ["log-encode-type"]="gzip";
+                ["sdk-version"]="2";
+                ["passport-sdk-version"]="5051452";
+                ["x-vc-bdturing-sdk-version"]="4.0.3.cn";
+                ["x-ss-dp"]="8662";
+                ["X-SS-STUB"]=..string.upper(..crypt.md5(body))
+            }
+        };
+    };
+    parseResponse = function(profile,status,body,setCookies){
+        var ok,err = validateProfile(profile);
+        if(!ok) return null,err;
+        if(status==401 || status==403) return null,"AUTHENTICATION_REQUIRED";
+        if(status==429) return null,"RATE_LIMITED";
+        if(type(status)!="number") return null,"NETWORK_ERROR";
+        if(status>=300 && status<400) return null,"REDIRECT_REFUSED";
+        if(status<200 || status>=300) return null,"HTTP_ERROR";
+        if(type(body)!="string" || !#..string.trim(body)) return null,"ANONYMOUS_LIMITED";
+        if(#body>1024*1024) return null,"RESPONSE_TOO_LARGE";
+        var data = ..JSON.tryParse(body);
+        if(type(data)!="table" || ..table.isArray(data)) return null,"INVALID_RESPONSE";
+        if(data.code!==null && data.code!==0 && data.code!=="0") return null,"REGISTRATION_REJECTED";
+        // Only *_str: JSON numbers above 2^53 cannot safely represent these IDs.
+        if(!isServerId(data.device_id_str) || !isServerId(data.install_id_str)) return null,"NO_GUEST_IDENTITY";
+        var p = ..table.clone(profile);
+        p.device_id_str,p.install_id_str = data.device_id_str,data.install_id_str;
+        p.device_token = null;
+        p.ttreq,p.store_region,p.store_region_src = null,null,null;
+        if(setCookies!==null && !..table.isArray(setCookies)) return null,"INVALID_RESPONSE";
+        var cookieFields = {ttreq="ttreq";["store-region"]="store_region";["store-region-src"]="store_region_src"};
+        for(i,line in setCookies){
+            if(type(line)!="string" || #line>16384 || ..string.find(line,"[\r\n]")) return null,"INVALID_RESPONSE";
+            var name,value = ..string.match(line,"^([\w\-]+)=([^;]*)");
+            var field = cookieFields[[name]];
+            if(field && value && #value) p[field] = value;
+        }
+        // A guest that cannot be used for search is not silently regenerated.
+        if(!p.ttreq) return null,"GUEST_TICKET_MISSING";
+        return p;
+    };
+    var send = function(req){
+        // WinHTTP intentionally isolates this anonymous identity from browser/WinINet cookies.
+        var http = ..inet.whttp(req.headers["User-Agent"],"IE");
+        http.ignoreCertErrors(false);
+        http.setTimeouts(10000,15000,15000);
+        var ok = http.beginRequest(req.url,req.method);
+        if(!ok){ http.close(); return null,"NETWORK_ERROR"; }
+        http.disableCookies();
+        http.disableRedirects();
+        http.disable(4/*_WINHTTP_DISABLE_AUTHENTICATION*/);
+        http.writeHeader(req.headers);
+        var sent,status = http.send(req.body);
+        if(!sent){ http.close(); return null,"NETWORK_ERROR"; }
+        var headers = http.readHeaderList();
+        var chunks,total = [],0;
+        for(chunk,size in http.eachRead(16384)){
+            total += #chunk;
+            if(total>1024*1024){ http.close(); return null,"RESPONSE_TOO_LARGE"; }
+            ..table.push(chunks,chunk);
+        }
+        var readError = http.lastReadErrCode;
+        http.close();
+        if(readError) return null,"NETWORK_ERROR";
+        var body = ..string.join(chunks);
+        var encoding = headers[["content-encoding"]][[1]];
+        if(encoding && encoding!="identity") return null,"UNSUPPORTED_CONTENT_ENCODING";
+        // WinHTTP returns a dense table, but parseResponse expects a native array.
+        var lines=headers[["set-cookie"]],cookies=[];
+        for(i=1;#lines)cookies[i]=lines[i];
+        return {status=status;body=body;setCookies=cookies};
+    };
+    register = function(profile,options){
+        if(options===null) options = {};
+        var req,err = buildRequest(profile,options.nowMillis);
+        if(!req) return null,err;
+        var transport = options.transport : send;
+        var response;
+        response,err = transport(req);
+        if(!response) return null,err:"NETWORK_ERROR";
+        var p;
+        p,err = parseResponse(profile,response.status,response.body,response.setCookies);
+        // Return only fixed diagnostics as third value, never the response/URL/cookies.
+        return p,err,{httpStatus=response.status;responseBytes=#response.body};
+    };
+}
+
+/**intellisense()
+hongguo.protocol.openRegistration = openhongguo anonymous registration port. Host-only. No EXE/Go/Java runtime; no automatic retries or identity rotation.\n
+hongguo.protocol.openRegistration.newProfile(.(device,entropy,nowMillis) = Create a fresh local installation. Optional deterministic entropy is for tests only.\n
+hongguo.protocol.openRegistration.buildRequest(.(profile,nowMillis) = Build the native registration request; contains private installation fields.\n
+hongguo.protocol.openRegistration.register(.(profile,options) = Explicit single registration attempt. Returns profile or null,fixedError,diagnostics.\n
+end intellisense**/

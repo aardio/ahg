@@ -1,0 +1,40 @@
+/* Native local-history routing. No file access, no cloud provider, no public JS API.
+   The caller owns a stable installation key. Never derive it from a login session. */
+import crypt.hmac;
+import crypt.random;
+namespace hongguo.app.watchScope {
+    fromAccount=function(state,key,now){
+        if(state[["ready"]]!==true || state.initializing || state.busy || state.storageError || state.expired)return null,"HISTORY_OWNER_UNAVAILABLE";
+        if(now===null)now=..time.stamp();
+        if(state.sessionExpiresAt && now>=state.sessionExpiresAt)return null,"HISTORY_OWNER_UNAVAILABLE";
+        for(_,phase in ["starting","pending","scanned","confirming","closed"])if(state.phase===phase)return null,"HISTORY_OWNER_UNAVAILABLE";
+        if(state.loggedIn===false && state.user===null && !state.errorCode)return "guest";
+        var uid=state[["user"]][["userId"]];
+        if(state.loggedIn!==true || type(uid)!="string" || #uid>30 || !..string.match(uid,"^[1-9]\d*$"))return null,"HISTORY_OWNER_UNAVAILABLE";
+        if(!type.isString(key) || #key!==32)return null,"HISTORY_KEY_UNAVAILABLE";
+        var mac=..crypt.hmac.sha256(key,"hongguo/local-watch/v1:"++uid);
+        if(!mac)return null,"HISTORY_KEY_UNAVAILABLE";
+        var hex=mac.getHexValue(false);if(type(hex)!="string" || #hex!==64)return null,"HISTORY_KEY_UNAVAILABLE";
+        return "account-"++hex;
+    };
+    create=function(root){
+        if(type(root)!="string" || !#root)return null,"INVALID_PATH";
+        var nonce=..crypt.random(12);if(!nonce)return null,"HISTORY_OWNER_UNAVAILABLE";
+        var prefix=..string.hex(nonce),epoch=0,current,ticket;
+        return {
+            // null (initializing/expired/failure) is a fence, not a guest fallback.
+            selectScope=function(scope){
+                if(scope!=="guest" && (type(scope)!="string" || !..string.match(scope,"^account\-[0-9a-f]{64}$")))scope=null;
+                if(scope!==current){epoch++;current=scope;ticket=null;if(current)ticket=prefix++"-"++tostring(epoch);}
+                if(!ticket)return null,"HISTORY_OWNER_UNAVAILABLE";
+                return ticket;
+            };
+            // Call at dispatch AND before applying a late result. Private path for watchStore only.
+            pathFor=function(lease){
+                if(!ticket || lease!==ticket)return null,"HISTORY_SCOPE_CHANGED";
+                if(current==="guest")return ..io.joinpath(root,"watch-state.json");
+                return ..io.joinpath(root,"watch-profiles",current,"watch-state.json");
+            };
+        };
+    };
+}

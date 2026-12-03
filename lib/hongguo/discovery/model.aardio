@@ -1,0 +1,82 @@
+/* Public card primitives. IDs never pass through lossy floating point. */
+import JSON.strict;
+namespace hongguo.discovery.model {
+    text=function(...){for(_,v in [...])if(type(v)=="string" && #v)return v;return "";};
+    id=function(v){
+        if(type(v)=="number" && v>0 && v<=9007199254740991 && v==..math.floor(v))v=tostring(v);
+        if(type(v)=="string" && ..string.match(v,"^[1-9][0-9]{3,24}$"))return v;
+    };
+    count=function(v){
+        if(type(v)=="string"){
+            if(!..string.match(v,"^\d+$") || #v>16)return null;
+            v=tonumber(v);
+        }
+        if(type(v)=="number" && v>=0 && v<=9007199254740991 && v==..math.floor(v))return v;
+    };
+    firstCount=function(...){for(_,v in [...]){var n=count(v);if(n!==null)return n;}};
+    flag=function(v){return v===true || v===1 || v==="1" || v==="true";};
+    image=function(v){
+        if(type(v)!="string" || #v>8192)return "";
+        for(i=1;#v)if(v[i]<=32 || v[i]==127)return "";
+        if(..string.left(v,8)!="https://")return "";
+        var slash=..string.indexOf(v,"/",9);
+        if(!slash || slash==9)return "";
+        for(i=9;slash-1){
+            var b=v[i];
+            if(b==45 || b==46 || (b>=48 && b<=57) || (b>=65 && b<=90) || (b>=97 && b<=122))continue;
+            return "";
+        }
+        return v;
+    };
+    compatibleCover=function(url){
+        url=image(url);
+        var slash=..string.indexOf(url,"/",9);
+        if(!slash || ..string.slice(url,slash,slash+10)!="/novel-pic/")return url;
+        var host=..string.slice(url,9,slash-1),ending=..string.indexOf(url,"~",slash+11);
+        if(!ending)return url;
+        var obj=..string.slice(url,slash+11,ending-1);
+        if(#obj<16 || #obj>64 || !..string.match(obj,"^[0-9a-fA-F]+$"))return url;
+        // Only the observed official novel-pic object format, never arbitrary URLs.
+        if(host=="p3-reading-sign.fqnovelpic.com" || host=="p6-reading-sign.fqnovelpic.com"
+            || host=="p9-reading-sign.fqnovelpic.com" || host=="p3-novel.byteimg.com")
+            return "https://p3-novel.byteimg.com/novel-pic/"++obj++"~tplv-shrink:640:0.image";
+        return url;
+    };
+    tags=function(rows){
+        if(type(rows)=="string")rows=..JSON.strict.tryParse(rows,{maxBytes=65536;maxDepth=12});
+        var out=[],seen={};
+        if(!..table.isArray(rows))return out;
+        for(_,v in rows){
+            var name;
+            if(type(v)=="string")name=v;
+            elseif(type(v)=="table")name=text(v.name,v.content);
+            if(type(name)=="string" && #name && !seen[name]){seen[name]=true;..table.push(out,name);}
+        }
+        return out;
+    };
+    card=function(node,source){
+        if(type(node)!="table")return null;
+        var sid=id(node.seriesId):id(node.series_id_str):id(node.series_id);
+        var title=text(node.series_title,node.title,node.series_name);
+        if(!sid || !#title)return null;
+        var cover=image(text(node.series_cover,node.cover,node.cover_url));
+        var out={id=sid;title=title;source=source;cover=cover;coverJpeg=compatibleCover(cover);
+            description=text(node.series_intro,node.description,node.video_desc);
+            tags=tags(node.category_schema:node.category_list:node.tags);
+            statusTags=tags(node.statusTags);heatText=text(node.heatText);scoreText=text(node.scoreText);
+            favoriteText=text(node.favoriteText);likeText=text(node.likeText);
+            episodeCount=firstCount(node.episode_cnt,node.episodeCount,node.episode_total_cnt);
+            rank=count(node.rank);firstEpisodeId=id(node.first_vid);
+            disablePlay=flag(node.disable_play)};
+        return out;
+    };
+    unique=function(items){
+        var out=[],seen={};
+        for(_,v in items)if(!seen[v.id]){seen[v.id]=true;..table.push(out,v);}
+        return out;
+    };
+}
+/*****intellisense()
+hongguo.discovery.model.card(node,source) = 白名单卡片投影；ID 保持字符串，缺失计数保持 null
+hongguo.discovery.model.compatibleCover(url) = 已验证官方 novel-pic 对象的 JPEG 地址，其他 HTTPS 原样保留
+end intellisense*****/

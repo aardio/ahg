@@ -1,0 +1,82 @@
+
+/*
+ SPDX-License-Identifier: Apache-2.0
+ Port of openhongguo sign/{aes,playback_v5_aes}.go. Modified 2026-11-26.
+ Protocol-specific TWO-round transform, NOT standard AES / NOT for general crypto.
+*/
+
+import hongguo.protocol.openSign.bits;
+import hongguo.protocol.openSign.v5Tables;
+namespace hongguo.protocol.openSign.v5Cipher {
+    var p=..hongguo.protocol.openSign.bits;
+    var t=..hongguo.protocol.openSign.v5Tables;
+    var cons=[[2,0,3,1],[1,3,2,0],[3,2,1,0],[2,3,1,0]];
+    var orders=[
+        [0,9,14,15,4,13,2,7,8,1,6,3,12,5,10,11],
+        [0,9,14,11,4,13,2,3,8,1,6,15,12,5,10,7],
+        [0,9,14,3,4,13,2,15,8,1,6,11,12,5,10,7],
+        [0,9,14,15,4,13,2,3,8,1,6,11,12,5,10,7]
+    ];
+    var initialWords=[0xbbb5de72,0xd4638d5b,0x92a5f73b,0x89f8a1c9];
+    var xt=function(x){ var v=x<<1; if(x&128) v=v^0x1b; return v&255; };
+    encrypt = function(data,key,iv,timestamp){
+        if(!type.isString(data)||!type.isString(key)||#key!=16||!type.isString(iv)||#iv!=16||!p.validU32(timestamp))
+            return null,"INVALID_SIGN_INPUT";
+        var word=(timestamp&3)+1;
+        var box=..string.slice(t.playbackV5Sbox,(word-1)*256+1,word*256);
+        var initial=initialWords[word],con=cons[word],order=orders[word];
+        var expanded=..raw.buffer(48,p.xorBytes(..string.repeat(4,p.le32(initial)),key));
+        var rounds=8;
+        for(i=4;11){
+            var at=4*(i-1);
+            var a,b,c,d=expanded[at+1],expanded[at+2],expanded[at+3],expanded[at+4];
+            if((i&3)==0) a,b,c,d=((initial>>>(rounds&24))^box[b+1])&255,box[c+1],box[d+1],box[a+1];
+            rounds+=2;
+            expanded[at+5],expanded[at+6],expanded[at+7],expanded[at+8]=a^expanded[at-11],b^expanded[at-10],c^expanded[at-9],d^expanded[at-8];
+        }
+        var block=function(value){
+            var s=..raw.buffer(value);
+            var addCon=function(round){
+                for(i=0;3) for(j=0;3) s[i*4+j+1]=s[i*4+j+1]^expanded[round*16+i*4+con[j+1]+1];
+            };
+            addCon(0);
+            for(round=1;2){
+                for(i=1;16) s[i]=box[s[i]+1];
+                var old=..raw.tostring(s);
+                for(i=0;3) for(j=0;3) s[i*4+j+1]=old[con[i+1]*4+j+1];
+                old=..raw.tostring(s);
+                for(i=1;16) s[i]=old[order[i]+1];
+                if(round==1){
+                    old=..raw.tostring(s);
+                    for(i=0;3) for(j=0;3) s[i*4+j+1]=old[i*4+con[j+1]+1];
+                    for(i=1;4){
+                        var a,b,c,d=s[i],s[4+i],s[8+i],s[12+i];
+                        var v=a^b^c^d;
+                        s[i],s[4+i],s[8+i],s[12+i]=a^v^xt(a^b),b^v^xt(b^c),c^v^xt(c^d),d^v^xt(d^a);
+                    }
+                }
+                addCon(round);
+            }
+            for(i=1;16) s[i]=s[i]^expanded[16+i];
+            return ..raw.tostring(s);
+        };
+        var wire=[6,5,3,4,2,7,1,0],compact=[1,7,3,6,2,0,4,5];
+        var plain=..raw.buffer(32);
+        for(i=0;30) for(j=1;8){
+            var at=i*8+j;
+            if(at<=#data) plain[i+1]=plain[i+1]|(((data[at]>>>wire[j])&1)<<compact[j]);
+        }
+        plain[32]=1;
+        var first=block(p.xorBytes(..string.slice(plain,1,16),iv));
+        var bits=first++block(p.xorBytes(..string.slice(plain,17,32),first));
+        var out=..raw.buffer(data);
+        for(i=0;30) for(j=1;8){
+            var at=i*8+j;
+            if(at<=#out) out[at]=(out[at]&~(1<<wire[j]))|(((bits[i+1]>>>compact[j])&1)<<wire[j]);
+        }
+        return bits[[32]]++..raw.tostring(out);
+    };
+}
+/**intellisense()
+hongguo.protocol.openSign.v5Cipher.encrypt(.(data,key,iv,timestamp) = Internal V5 wire transform (not standard AES).\n
+end intellisense**/

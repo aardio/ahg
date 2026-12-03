@@ -1,0 +1,318 @@
+/* Website Web Passport only. Native private actor; no App identity or cloud sync.
+   Protocol parameters follow the public official website, not a bundled login page. */
+import JSON.strict;
+import crypt;
+import crypt.protectData;
+import inet.url;
+import inet.whttp;
+import fsys.atomicFile;
+import fsys.file;
+namespace hongguo.app.account {
+    var origin="https://hongguoduanju.com";
+    var userAgent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36";
+    var baseQuery={aid="513755";passport_jssdk_version="3.4.10";passport_jssdk_type="normal";
+        account_sdk_source="web";is_from_ttaccountsdk="1";language="zh";next=origin++"/"};
+    var allowedErrors={};
+    for(_,code in ["ACCOUNT_NETWORK_ERROR","ACCOUNT_INVALID_RESPONSE","ACCOUNT_SECURITY_BLOCKED","ACCOUNT_RATE_LIMITED",
+        "ACCOUNT_VERIFICATION_REQUIRED","ACCOUNT_REJECTED","ACCOUNT_QR_EXPIRED","ACCOUNT_SESSION_INVALID","ACCOUNT_STORE_FAILED",
+        "ACCOUNT_STORE_LOCKED","ACCOUNT_STORE_CLEANUP","ACCOUNT_IDENTITY_FAILED","ACCOUNT_CLOSED","ACCOUNT_SUPERSEDED",
+        "ACCOUNT_QR_INVALID","ACCOUNT_QR_TOO_SOON","BUSY"])allowedErrors[code]=true;
+    var safeError=function(code){if(type(code)=="string"&&allowedErrors[code])return code;return "ACCOUNT_NETWORK_ERROR";};
+    trustedUrl=function(url){
+        if(type(url)!="string"||!#url||#url>16384||..string.find(url,"[\s\\]"))return false;
+        var info=..inet.url.split(url);
+        if(!info||info.scheme!=="https"||info.user!==null||info.password!==null)return false;
+        if(info.port!==443)return false;
+        var host=..string.lower(info.host:"");
+        return host==="hongguoduanju.com" || ..string.right(host,18)===".hongguoduanju.com";
+    };
+    var validValue=function(v){
+        if(type(v)!="string"||#v>8192)return false;
+        for(i=1;#v){var b=v[i];if(b<=32||b>=127||b==59)return false;}
+        return true;
+    };
+    var cookieMap=function(src){
+        if(type(src)!="table"||..table.isArray(src))return null;
+        var out={@{_readonly=false}},count=0,total=0;
+        for(k,v in src){
+            if(type(k)!="string"||#k>128||!..string.match(k,"^[A-Za-z0-9_\-]+$")||!validValue(v))return null;
+            count++;total+=#k+#v;if(count>64||total>32768)return null;
+            if(#v)out[k]=v;
+        }
+        return out;
+    };
+    var cookieText=function(cookies){
+        var a=[];for(k,v in cookies)..table.push(a,k++"="++v);
+        return ..string.join(a,"; ");
+    };
+    var absorb=function(cookies,lines,now){
+        if(lines===null)return ..table.assign({@{_readonly=false}},cookies);
+        if(type(lines)=="string")lines=[lines];
+        if(!..table.isArrayLike(lines)||#lines>64)return null;
+        var next=..table.assign({@{_readonly=false}},cookies);
+        for(_,raw in lines){
+            if(type(raw)!="string"||#raw>16384||..string.find(raw,"[\r\n]"))return null;
+            var name,value=..string.match(raw,"^([A-Za-z0-9_\-]+)=([^;]*)");
+            if(!name||!validValue(value))return null;
+            var remove=!#value;
+            for(_,part in (..string.splitLiteral(raw,";"))){
+                var key,val=..string.match(..string.trim(part),"^([^=]+)=(.*)$");
+                if(key){
+                    key=..string.lower(key);
+                    if(key==="domain"){
+                        val=..string.lower(val);
+                        if(val!=="hongguoduanju.com"&&val!==".hongguoduanju.com")return null;
+                    }
+                    elseif(key==="max-age"){
+                        var age=tonumber(val);if(age!==null&&age<=0)remove=true;
+                    }
+                }
+            }
+            if(remove)next[name]=null;else next[name]=value;
+        }
+        return cookieMap(next);
+    };
+    var sessionExpires=function(cookies){
+        var guard=cookies.sid_guard;if(type(guard)!="string")return 0;
+        var parts=..string.splitLiteral(..inet.url.decode(guard):guard,"|");
+        var issued=tonumber(parts[2]),age=tonumber(parts[3]);
+        if(!issued||!age||issued<=0||age<=0||age>366*86400)return 0;
+        return (issued+age)*1000;
+    };
+    var projectUser=function(data){
+        var id=data[["user_id_str"]]:data[["user_id"]];
+        if(type(id)=="number"&&id>0&&id<=9007199254740991&&id%1==0)id=tostring(id);
+        if(type(id)!="string"||#id>30||!..string.match(id,"^[1-9]\d*$"))return null;
+        // Prefer an actual display nickname; never fill it with a login handle or UID.
+        for(_,field in ["nickname","nick_name","screen_name","name"]){
+            for(_,part in [data,data[["user_info"]]:{},data[["user"]]:{}]){
+                var name=part[[field]];
+                if(type(name)!="string")continue;
+                name=..string.trim((..string.replace(name,"[\x00-\x1f\x7f]"," ")));
+                if(!#name || name===id || ..string.match(name,"^<红果>?用户\d*$"))continue;
+                return {userId=id;name=..string.slice(name,1,80,true)};
+            }
+        }
+        return {userId=id};
+    };
+    var checkEnvelope=function(value){
+        if(type(value)!="table")return null,"ACCOUNT_INVALID_RESPONSE";
+        var data=value[["data"]];if(type(data)!="table")return null,"ACCOUNT_INVALID_RESPONSE";
+        var code=data[["error_code"]];if(code===null)code=value[["error_code"]];
+        if(code!==null&&code!==0){
+            if(code===2046||code===1105)return null,"ACCOUNT_VERIFICATION_REQUIRED";
+            return null,"ACCOUNT_REJECTED";
+        }
+        if(value[["message"]]==="error")return null,"ACCOUNT_REJECTED";
+        return data;
+    };
+    var validQr=function(qr){
+        if(type(qr)!="string"||#qr>512*1024)return null;
+        if(..string.left(qr,22)!=="data:image/png;base64,"){
+            if(!..string.match(qr,"^[A-Za-z0-9+/=]+$"))return null;
+            qr="data:image/png;base64,"++qr;
+        }
+        var base64=..string.slice(qr,23);
+        if(!..string.match(base64,"^[A-Za-z0-9+/=]+$"))return null;
+        var bin=..crypt.decodeBin(base64);
+        if(!bin||#bin<33||..string.left(bin,8)!=='\x89PNG\r\n\x1a\n'||..string.slice(bin,13,16)!=="IHDR")return null;
+        var w=bin[17]*16777216+bin[18]*65536+bin[19]*256+bin[20];
+        var h=bin[21]*16777216+bin[22]*65536+bin[23]*256+bin[24];
+        if(w<32||h<32||w>1024||h>1024||w!==h)return null;
+        return qr;
+    };
+    create=function(options){
+        if(options===null)options={};if(type(options)!="table")return null,"INVALID_OPTIONS";
+        var path=options.sessionPath;if(path===null)path=..io.appData("aar-hongguo/account-session.dpapi");
+        if(type(path)!="string"||!#path)return null,"INVALID_OPTIONS";
+        path=..fsys.path.canonicalize(path,false);if(!path)return null,"INVALID_OPTIONS";
+        var transport=options.transport,clock=options.clock:..time.stamp;
+        var isCurrent=options.isCurrent;if(isCurrent===null)isCurrent=function(){return true;};
+        if(transport!==null&&type(transport)!="function")return null,"INVALID_OPTIONS";
+        if(type(clock)!="function"||type(isCurrent)!="function")return null,"INVALID_OPTIONS";
+        if(!..io.createDir(..io.splitpath(path).dir))return null,"ACCOUNT_STORE_FAILED";
+        var lock=..fsys.file(path++".lock","w+D",0);if(!lock)return null,"ACCOUNT_STORE_LOCKED";
+        var committed=null,pending=null,closed=false,busy=false,storageError=null,cleanupPending=null;
+        var requests=0,phase="idle",lastError=null,attempt=0,verified=false;
+        var load=function(){
+            if(!..io.exists(path))return true;
+            var file=..fsys.file(path,"r",1);if(!file)return null,"ACCOUNT_SESSION_INVALID";
+            var size=file.size();if(!size||size>128*1024){file.close();return null,"ACCOUNT_SESSION_INVALID";}
+            var sealed=file.read(size);file.close();if(sealed===null||#sealed!=size)return null,"ACCOUNT_SESSION_INVALID";
+            var plain=..crypt.protectData.decrypt(sealed,false,1);if(!plain)return null,"ACCOUNT_SESSION_INVALID";
+            var state,err=..JSON.strict.tryParse(..raw.tostring(plain),{maxBytes=65536;largeIntegers="string"});
+            if(err||type(state)!="table"||state.version!==1)return null,"ACCOUNT_SESSION_INVALID";
+            var cookies=cookieMap(state.cookies),user=projectUser({user_id_str=state[["user"]][["userId"]];name=state[["user"]][["name"]]});
+            if(!cookies||(!cookies.sessionid&&!cookies.sessionid_ss)||!user)return null,"ACCOUNT_SESSION_INVALID";
+            committed={cookies=cookies;user=user};return true;
+        };
+        if(options.forgetSessionOnStart===true){
+            // Under the same write lock as login. Never restore the obsolete
+            // account, even when Windows will not let us remove its file yet.
+            var attr=::Kernel32.GetFileAttributesW(path);
+            if(attr===-1){
+                var code=::Kernel32.GetLastError();
+                if(code!==2 && code!==3)storageError="ACCOUNT_STORE_FAILED";
+            }
+            elseif((attr & 0x410) || !..io.remove(path))storageError="ACCOUNT_STORE_FAILED";
+        }
+        else {
+            var loaded,loadCode=load();if(!loaded)storageError=loadCode;
+        }
+        var alive=function(id){return !closed && attempt===id && isCurrent();};
+        var snapshot=function(includeQr){
+            var expiry=committed?sessionExpires(committed.cookies):0;
+            var expired=!!(expiry&&clock()>=expiry),logged=committed!==null&&!expired;
+            return {success=lastError===null;phase=phase;loggedIn=logged;user=logged?..table.clone(committed.user):null;
+                sessionVerified=verified;sessionExpiresAt=expiry;expired=expired;storageError=storageError;errorCode=lastError;
+                qrcode=includeQr&&pending?pending.qrcode:null;expiresAt=pending?pending.expiresAt:0;
+                scanned=phase==="scanned";encrypted=true};
+        };
+        var abort=function(code){pending=null;phase="error";lastError=safeError(code);return snapshot();};
+        var request=function(url,jar,id,redirects){
+            var current=url;
+            for(hop=0,5){
+                if(!alive(id))return null,"ACCOUNT_SUPERSEDED";
+                if(!trustedUrl(current))return null,"ACCOUNT_SECURITY_BLOCKED";
+                var headers={Accept="application/json, text/plain, */*";Origin=origin;Cookie=cookieText(jar)};
+                headers["User-Agent"]=userAgent;headers["x-tt-passport-csrf-token"]=jar.passport_csrf_token;
+                headers["Accept-Encoding"]="identity";
+                requests++;
+                var response;
+                if(transport){
+                    var ran,code;ran,response,code=call(transport,null,{url=current;method="GET";headers=headers;referer=origin++"/"});
+                    if(!ran||!response)return null,safeError(code);
+                }
+                else{
+                    var http=..inet.whttp(userAgent,"IE");http.ignoreCertErrors(false);http.setTimeouts(8000,10000,10000);
+                    if(!http.beginRequest(current,"GET",origin++"/")){http.close();return null,"ACCOUNT_NETWORK_ERROR";}
+                    http.disableCookies();http.disableRedirects();http.disable(4);
+                    http.writeHeader(headers);
+                    var sent,status=http.send();if(!sent){http.close();return null,"ACCOUNT_NETWORK_ERROR";}
+                    var h=http.readHeaderList(),chunks=[],total=0;
+                    for(chunk,size in http.eachRead(16384)){
+                        total+=size;if(total>1024*1024||!alive(id)){http.close();return null,"ACCOUNT_INVALID_RESPONSE";}
+                        ..table.push(chunks,chunk);
+                    }
+                    var readError=http.lastReadErrCode;http.close();if(readError)return null,"ACCOUNT_NETWORK_ERROR";
+                    if(h[["content-encoding"]][[1]]&&h["content-encoding"][1]!=="identity")return null,"ACCOUNT_INVALID_RESPONSE";
+                    response={status=status;body=..string.join(chunks);setCookies=h[["set-cookie"]];location=h[["location"]][[1]]};
+                }
+                if(!alive(id))return null,"ACCOUNT_SUPERSEDED";
+                if(type(response)!="table"||type(response.body)!="string"||#response.body>1024*1024)return null,"ACCOUNT_INVALID_RESPONSE";
+                if(response.status===429)return null,"ACCOUNT_RATE_LIMITED";
+                if(response.status===401||response.status===403)return null,"ACCOUNT_VERIFICATION_REQUIRED";
+                var next=absorb(jar,response.setCookies,clock());if(!next)return null,"ACCOUNT_INVALID_RESPONSE";
+                for(k,v in jar)jar[k]=null;
+                ..table.assign(jar,next);
+                if(response.status===301||response.status===302||response.status===303||response.status===307||response.status===308){
+                    if(!redirects||type(response.location)!="string"||!#response.location||hop===5)return null,"ACCOUNT_SECURITY_BLOCKED";
+                    current=..inet.url.joinpath(current,response.location);
+                }
+                else{
+                    if(response.status!==200)return null,"ACCOUNT_REJECTED";
+                    return response;
+                }
+            }
+        };
+        var json=function(pathName,extra,jar,id){
+            var url=origin++pathName++"?"++..inet.url.stringifyParameters(..table.assign({},baseQuery,extra));
+            var response,err=request(url,jar,id,false);if(!response)return null,err;
+            var value,e=..JSON.strict.tryParse(response.body,{maxBytes=1024*1024;maxDepth=32;largeIntegers="string"});
+            if(e)return null,"ACCOUNT_INVALID_RESPONSE";
+            return checkEnvelope(value);
+        };
+        var start=function(){
+            attempt++;var id=attempt;pending=null;lastError=null;phase="starting";
+            if(storageError)return abort(storageError);
+            var jar={@{_readonly=false}};
+            var data,err=json("/passport/web/get_qrcode/",{},jar,id);if(!data)return abort(err);
+            var token=data.token,qr=validQr(data.qrcode:data.qrcode_url);
+            if(type(token)!="string"||!#token||#token>4096||!qr)return abort("ACCOUNT_INVALID_RESPONSE");
+            var seconds=tonumber(data.expire_time),expiry;
+            if(seconds&&seconds>1000000000000)expiry=seconds;
+            elseif(seconds&&seconds>1000000000)expiry=seconds*1000;
+            else expiry=clock()+..math.clamp(seconds:180,30,600)*1000;
+            if(!(expiry>clock()&&expiry<=clock()+600000))return abort("ACCOUNT_QR_EXPIRED");
+            pending={token=token;qrcode=qr;expiresAt=expiry;jar=jar;nextPoll=clock()+2000;id=id};phase="pending";
+            return snapshot(true);
+        };
+        var commitProfile=function(jar,user,id){
+            if(!alive(id))return abort("ACCOUNT_SUPERSEDED");
+            if(cleanupPending)return abort("ACCOUNT_STORE_CLEANUP");
+            var text=..JSON.stringify({version=1;cookies=jar;user=user;savedAt=clock()});
+            if(#text>65536)return abort("ACCOUNT_STORE_FAILED");
+            var sealed=..crypt.protectData.encrypt(text,"hongguo account session",false,1);if(!sealed)return abort("ACCOUNT_STORE_FAILED");
+            if(!alive(id))return abort("ACCOUNT_SUPERSEDED");
+            var saved=..fsys.atomicFile.write(path,sealed,{flush=true;replaceExisting=true});cleanupPending=saved.pending;
+            if(!saved.committed)return abort("ACCOUNT_STORE_FAILED");
+            committed={cookies=jar;user=user};pending=null;phase="confirmed";lastError=null;verified=true;
+            if(!saved.ok)storageError="ACCOUNT_STORE_CLEANUP";
+            return snapshot();
+        };
+        // Explicit native action only. A profile lookup cannot log in or switch identity.
+        var refreshProfile=function(){
+            if(!committed || pending || snapshot().expired)return abort("ACCOUNT_SESSION_INVALID");
+            verified=false;if(storageError)return abort(storageError);
+            var jar=..table.assign({@{_readonly=false}},committed.cookies),id=attempt;
+            var info,code=json("/passport/account/info/v2/",{},jar,id);if(!info)return abort(code);
+            var user=projectUser(info);
+            if(!user || user.userId!==committed.user.userId || (!jar.sessionid&&!jar.sessionid_ss))return abort("ACCOUNT_IDENTITY_FAILED");
+            return commitProfile(jar,user,id);
+        };
+        var poll=function(){
+            if(!pending)return abort("ACCOUNT_QR_INVALID");
+            var p=pending,id=p.id;
+            if(clock()>=p.expiresAt){pending=null;phase="expired";lastError=null;return snapshot();}
+            if(clock()<p.nextPoll)return snapshot();
+            p.nextPoll=clock()+2000;
+            var data,err=json("/passport/web/check_qrconnect/",{token=p.token},p.jar,id);if(!data)return abort(err);
+            var status=tostring(data.status);
+            if(status==="new"||status==="1"){phase="pending";return snapshot();}
+            if(status==="scanned"||status==="2"){phase="scanned";return snapshot();}
+            if(status==="expired"||status==="5"||status==="canceled"||status==="4"){
+                pending=null;phase="expired";lastError=null;return snapshot();
+            }
+            if(status!=="confirmed"&&status!=="3")return abort("ACCOUNT_INVALID_RESPONSE");
+            phase="confirming";
+            var redirected,code=request(data.redirect_url,p.jar,id,true);if(!redirected)return abort(code);
+            if(!p.jar.sessionid&&!p.jar.sessionid_ss)return abort("ACCOUNT_IDENTITY_FAILED");
+            var info,infoCode=json("/passport/account/info/v2/",{},p.jar,id);if(!info)return abort(infoCode);
+            var user=projectUser(info);if(!user)return abort("ACCOUNT_IDENTITY_FAILED");
+            return commitProfile(p.jar,user,id);
+        };
+        var guarded=function(fn){
+            if(closed)return {success=false;errorCode="ACCOUNT_CLOSED";phase="closed"};
+            if(busy)return {success=false;errorCode="BUSY";phase=phase};
+            busy=true;var ok,result=call(fn,null);busy=false;
+            if(!ok)return abort("ACCOUNT_INVALID_RESPONSE");return result;
+        };
+        return {
+            start=function(){return guarded(start);};
+            poll=function(){return guarded(poll);};
+            refreshProfile=function(){return guarded(refreshProfile);};
+            cancel=function(){attempt++;pending=null;lastError=null;phase="idle";return snapshot();};
+            status=function(){return snapshot();};
+            logout=function(){return guarded(function(){
+                attempt++;pending=null;
+                if(cleanupPending)return abort("ACCOUNT_STORE_CLEANUP");
+                if(..io.exists(path)&&!..io.remove(path))return abort("ACCOUNT_STORE_FAILED");
+                committed=null;storageError=null;lastError=null;phase="idle";verified=false;return snapshot();
+            });};
+            getStats=function(){return {requests=requests;automaticRetries=0};};
+            close=function(){attempt++;pending=null;committed=null;closed=true;if(cleanupPending)cleanupPending.close();lock.close();return true;};
+        };
+    };
+}
+/*****intellisense()
+hongguo.app.account.create(options) = 官网扫码账号私有actor；默认LocalAppData/hongguo/account-session.dpapi，DPAPI和单写者锁，不访问App身份
+hongguo.app.account.trustedUrl(url) = 仅允许官方hongguoduanju.com HTTPS及明确的子域/443端口
+hongguo.app.account.create() = !hg_account.
+!hg_account.start() = 显式获取二维码；仅返回PNG data URL，不返回token/跳转/Cookie
+!hg_account.poll() = 轮询当前二维码，最短2秒；确认后官方跳转并验证UID，原子保存
+!hg_account.cancel() = 取消本次扫码，保留原账号
+!hg_account.status() = 本地白名单状态；恢复的会话不声称已在线核对
+!hg_account.logout() = 本机退出并删除DPAPI，不调用远程退出/同步
+!hg_account.getStats() = 请求计数，无敏感信息
+!hg_account.close() = 释放二维码/账号内存和单写者锁
+end intellisense*****/

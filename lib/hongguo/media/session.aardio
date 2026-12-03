@@ -1,0 +1,431 @@
+import wsock.tcp.simpleHttpServer;
+import hongguo.media.httpSource;
+import hongguo.media.mp4;
+import hongguo.media.readWindow;
+import hongguo.tcp.httpRange;
+import thread.table;
+import hongguo.lease;
+
+namespace hongguo.media.session {
+
+    var openFileSource = function(spec){
+        var path = spec[["path"]];
+        if(type(path) != "string" || !#path) return null,"Expected file path";
+        var fullPath = ..io.fullpath(path);
+        var size = ..io.getSize(fullPath);
+        if(type(size) != "number" || size < 8) return null,"Media file does not exist or is too small";
+        var tag = spec[["etag"]] : ('"file-' ++ tostring(size) ++ '"');
+        return {
+            kind = "file";
+            path = fullPath;
+            size = size;
+            etag = tag;
+            representationId = fullPath ++ '\n' ++ tag;
+            openReader = function(){
+                return {
+                    size = size;
+                    representationId = fullPath ++ '\n' ++ tag;
+                    read = function(pos,n){
+                        if(type(pos) != "number" || type(n) != "number" || pos < 0 || n < 0 || pos%1 != 0 || n%1 != 0 || pos > size-n || n > 16*1024*1024){
+                            return null,"Invalid file source range";
+                        }
+                        if(!n) return "";
+                        var file,err = ..io.file(fullPath,"rb");
+                        if(!file) return null,err;
+                        file.seek("set",pos);
+                        var bytes = file.read(n);
+                        file.close();
+                        if(!bytes || #bytes != n) return null,"Short file source read";
+                        return bytes;
+                    }
+                };
+            }
+        };
+    };
+
+    var openHttpSpec = function(spec){
+        var url = spec[["url"]];
+        var allowHttp = spec[["allowHttp"]];
+        // The old session tests use a host-owned loopback origin. Preserve
+        // that narrow contract without allowing arbitrary public HTTP URLs.
+        var urlInfo = type(url)=="string" ? ..inet.url.split(url);
+        if(allowHttp === null && type(urlInfo)=="table" && urlInfo.scheme=="http" && urlInfo.host=="127.0.0.1") allowHttp = true;
+        var sourceSpec = {
+            url = url;
+            size = spec[["size"]];
+            etag = spec[["etag"]];
+            expiresAt = spec[["expiresAt"]];
+            headers = spec[["headers"]];
+            userAgent = spec[["userAgent"]];
+            referer = spec[["referer"]];
+            allowHttp = allowHttp;
+            maxRedirects = spec[["maxRedirects"]];
+            proxy = spec[["proxy"]];
+            connectTimeout = spec[["connectTimeout"]];
+            requestTimeout = spec[["requestTimeout"]];
+            receiveTimeout = spec[["receiveTimeout"]]
+        };
+        var reader,err = ..hongguo.media.httpSource.openSpec(sourceSpec);
+        if(!reader) return null,err;
+        return {
+            kind = "http";
+            url = sourceSpec.url;
+            size = sourceSpec.size;
+            etag = sourceSpec.etag;
+            httpSpec = sourceSpec;
+            representationId = reader.representationId;
+            openReader = function(isCancelled){
+                return ..hongguo.media.httpSource.openSpec(sourceSpec,isCancelled);
+            }
+        };
+    };
+
+    var planOpenedSource = function(opened){
+        var reader,err = opened.openReader();
+        if(!reader) return null,err;
+        if(opened.kind==="http" && reader.size>=8){
+            // Nearby box headers and a small front-loaded moov share one GET.
+            // No read-ahead on distant boxes or beyond this fixed prefix.
+            var prefix,readErr=reader.read(0,..math.min(16*1024,reader.size));
+            if(!prefix)return null,readErr;
+            reader=..hongguo.media.readWindow.wrap(reader,prefix);
+        }
+        return ..hongguo.media.mp4.planCencSource(reader);
+    };
+
+    // Host-only planning entry used by the optional off-UI preparation worker.
+    // It does not create a session, publish keys, or mutate owner-thread state.
+    planSourceSpec = function(spec){
+        var opened,err;
+        if(spec[["url"]]) opened,err = openHttpSpec(spec);
+        else opened,err = openFileSource(spec);
+        if(!opened) return null,err;
+        return planOpenedSource(opened);
+    };
+
+    var warmLimit=8*1024*1024;
+    // Worker only. Keep upstream bytes (not decoded video) in RAM. Publish a
+    // usable prefix early, then extend it at most once. No extra loopback session.
+    warmHttp=function(spec,isCancelled,publish){
+        if(!spec[["url"]] || isCancelled())return;
+        var cfg=..table.assign({},spec,{connectTimeout=3000;requestTimeout=3500;receiveTimeout=3500});
+        var opened=openHttpSpec(cfg);if(!opened)return;
+        var source=opened.openReader(isCancelled);if(!source)return;
+        var size=..math.min(warmLimit,source.size),first=..math.min(256*1024,size);
+        if(first<8)return;
+        var head=source.read(0,first);if(!head || isCancelled())return;
+        // Some MP4s put their index at the end. Probe it, without speculative
+        // full-file scans or unbounded metadata transfers.
+        var extra,reads=0,0;
+        var probe={size=source.size;representationId=source.representationId;read=function(pos,n){
+            extra+=n;reads++;
+            if(extra>1024*1024 || reads>16)return null,"Prefetch index budget";
+            return source.read(pos,n);
+        }};
+        var plan=..hongguo.media.mp4.planCencSource(..hongguo.media.readWindow.wrap(probe,head));
+        if(!plan || isCancelled())return;
+        publish(plan,head);
+        if(first===size)return true;
+        var prefix=..raw.buffer(size);
+        ..raw.copy2(prefix,0,head,0,first);
+        for(pos=first,size-1,512*1024){
+            if(isCancelled())return;
+            var count=..math.min(512*1024,size-pos);
+            var bytes=source.read(pos,count);if(!bytes)return;
+            ..raw.copy2(prefix,pos,bytes,0,count);
+        }
+        if(!isCancelled())publish(plan,prefix);
+        return true;
+    };
+
+    createServer = function(options){
+        var tableName = "hongguo.media.session." ++ tostring(::Kernel32.GetCurrentProcessId()) ++ "." ++ tostring(..time.tick()) ++ "." ++ tostring(..math.random(100000,999999));
+        var state = ..thread.table(tableName,true);
+        state.set("sessions",{});
+
+        var playerPageHtml = options[["pageHtml"]];
+        var srv = ..wsock.tcp.simpleHttpServer.mainThread(function(response,request){
+            response.headers["Cache-Control"] = "no-store";
+            if(request.pathInfo == "/" || request.pathInfo == "/player.html"){
+                if(!pageHtml) return response.errorStatus(404);
+                response.contentType = "text/html; charset=utf-8";
+                return response.write(pageHtml);
+            }
+
+            var token = ..string.match(request.pathInfo,"^/media/(s\d+)\.mp4$");
+            if(!token) return response.errorStatus(404);
+
+            import hongguo.media.httpSource;
+            import hongguo.media.mp4;
+            import hongguo.media.readWindow;
+            import hongguo.tcp.httpRange;
+            import thread.table;
+
+            var shared = thread.table(stateTableName);
+            var slot="sessions."++token;
+            var entry=shared.getByPath(slot);
+            var isCancelled = function(){
+                if(!entry || entry.closed) return true;
+                if(entry.expiresAt !== null && ..time.stamp() >= entry.expiresAt * 1000) return true;
+                // A prepared URL must already be readable when mpv accepts loadfile.
+                // Membership in one atomically published map is the cancellation fence.
+                return shared.getByPath(slot++".generation") !== entry.generation;
+            };
+            if(isCancelled()) return response.errorStatus(410);
+
+            var baseReader;
+            if(entry.kind == "http"){
+                var err;
+                baseReader,err = hongguo.media.httpSource.openSpec(entry.httpSpec,isCancelled);
+                if(!baseReader) return response.errorStatus(502);
+                var prefix=entry.hasPrefix ? shared.get("cache:"++token) : null;
+                if(prefix || networkReadAhead)baseReader=hongguo.media.readWindow.wrap(baseReader,prefix,networkReadAhead);
+            }
+            elseif(entry.kind == "file"){
+                var fullPath = entry.path;
+                var size = entry.size;
+                var repId = entry.representationId;
+                var paceMs = entry.paceMsPer64KiB;
+                baseReader = {
+                    size = size;
+                    representationId = repId;
+                    read = function(pos,n){
+                        if(type(pos) != "number" || type(n) != "number" || pos < 0 || n < 0 || pos%1 != 0 || n%1 != 0 || pos > size-n || n > 16*1024*1024){
+                            return null,"Invalid file source range";
+                        }
+                        if(!n) return "";
+                        var file,err = io.file(fullPath,"rb");
+                        if(!file) return null,err;
+                        file.seek("set",pos);
+                        var bytes = file.read(n);
+                        file.close();
+                        if(!bytes || #bytes != n) return null,"Short file source read";
+                        if(paceMs && paceMs > 0 && n > 0){
+                            sleep(math.max(1,math.ceil(paceMs * n / 65536)));
+                        }
+                        return bytes;
+                    }
+                };
+            }
+            else{
+                return response.errorStatus(500,"Unknown media source kind");
+            }
+
+            var guardedReader = {
+                size = baseReader.size;
+                representationId = baseReader.representationId;
+                read = function(pos,n){
+                    if(isCancelled()) return null,"Media session was closed";
+                    var bytes,err = baseReader.read(pos,n);
+                    if(!bytes) return null,err;
+                    if(isCancelled()) return null,"Media session was closed";
+                    return bytes;
+                }
+            };
+
+            var view,err = hongguo.media.mp4.bindCencPlan(entry.plan,guardedReader,entry.key);
+            if(!view) return response.errorStatus(500,err);
+            return hongguo.tcp.httpRange.serveView(response,request,view,"video/mp4",isCancelled);
+        });
+
+        srv.threadNum = options[["threadNum"]] : 4;
+        srv.threadGlobal = {
+            stateTableName = tableName;
+            pageHtml = playerPageHtml;
+            networkReadAhead = options[["networkReadAhead"]] ? 512*1024 : 0;
+        };
+        var ok,err = srv.start("127.0.0.1");
+        if(!ok){
+            ..thread.set(tableName,null);
+            return null,err;
+        }
+
+        // All mutations run on the owning host thread. Worker threads only read
+        // snapshots. revision also fences a prepare that returns after close/stop.
+        var nextGen,revision = 0,0;
+        var currentInfo,currentExpiry;
+        var sessions = {};
+        var stopped = false;
+        var publish = function(){ state.set("sessions",sessions); };
+        var infoFor = function(entry){
+            return {
+                token=entry.token;generation=entry.generation;title=entry.title;
+                url=srv.getUrl("/media/" ++ entry.token ++ ".mp4");
+                size=entry.plan.size;sourceSize=entry.plan.sourceSize;
+                sampleCount=entry.plan.index.sampleCount;offsetDelta=entry.plan.offsetDelta
+            };
+        };
+
+        var deactivateAll = function(){
+            revision++;
+            var expired=sessions;
+            sessions = {};
+            publish();
+            for(token,entry in expired)if(entry.hasPrefix)state.set("cache:"++token,null);
+            currentInfo,currentExpiry = null,null;
+            return true;
+        };
+
+        var abortClip = function(token){
+            if(type(token) != "string" || !#token) return null,"INVALID_SESSION";
+            if(stopped) return true;
+            var entry = sessions[[token]];
+            // Abort is only for an uncommitted candidate; never closes an active one.
+            if(entry && entry.status === "prepared"){
+                sessions[token] = null;
+                publish();
+                if(entry.hasPrefix)state.set("cache:"++token,null);
+            }
+            return true;
+        };
+
+        var closeSession = function(token){
+            if(stopped) return true;
+            if(token === null) return deactivateAll(); // explicit host teardown / legacy API
+            if(currentInfo && currentInfo.token === token) return deactivateAll();
+            return abortClip(token); // stale token cannot close a newer active source
+        };
+
+        var commitClip = function(token,accept){
+            if(stopped) return null,"SESSION_CLOSED";
+            var entry = sessions[[token]];
+            if(!entry || entry.status !== "prepared" || entry.baseRevision !== revision) return null,"SUPERSEDED";
+            if(entry.accepting) return null,"SESSION_BUSY";
+            if(entry.expiresAt !== null && !..hongguo.lease.check(entry.expiresAt)){
+                abortClip(token);
+                return null,"LINK_EXPIRED";
+            }
+            // Validate BEFORE loadfile. Nothing blocking/fallible is scheduled
+            // after its acceptance. A command ACK is not a decoded-first-frame ACK.
+            if(accept !== null){
+                if(type(accept) != "function") return null,"INVALID_SESSION";
+                entry.accepting = true;
+                var ok,accepted = call(accept,null);
+                entry.accepting = false;
+                if(stopped || sessions[[token]] !== entry || entry.baseRevision !== revision){
+                    abortClip(token);
+                    return null,"SUPERSEDED";
+                }
+                if(!ok || !accepted){
+                    abortClip(token);
+                    return null,"PLAYER_LOAD_FAILED";
+                }
+            }
+            entry.status = "active";
+            revision++;
+            var retired=sessions;
+            sessions = {[token]=entry};
+            publish(); // one swap: preserves this URL, invalidates old active/pending reads
+            for(id,old in retired)if(id!==token && old.hasPrefix)state.set("cache:"++id,null);
+            currentInfo,currentExpiry = infoFor(entry),entry.expiresAt;
+            return ..table.assign({},currentInfo);
+        };
+
+        var prepareClip = function(spec,warm){
+            if(stopped) return null,"SESSION_CLOSED";
+            var beganAt = revision;
+            if(type(spec) != "table") return null,"Expected media session spec";
+            var expiry = spec[["expiresAt"]];
+            if(expiry !== null){
+                var ok,err = ..hongguo.lease.check(expiry);
+                if(!ok) return null,err;
+            }
+            var key = spec[["key"]];
+            if(!type.isString(key) || #key != 16) return null,"CENC key must be 16 bytes";
+
+            var opened,openErr;
+            if(spec[["url"]]) opened,openErr = openHttpSpec(spec);
+            else opened,openErr = openFileSource(spec);
+            if(!opened) return null,openErr;
+
+            var plan,planErr,prefix;
+            var cached=warm[["plan"]];
+            if(opened.kind==="http" && cached[["sourceSize"]]===opened.size && cached.representationId===opened.representationId
+                && #warm.prefix>0 && #warm.prefix<=..math.min(warmLimit,opened.size)){
+                plan=cached;prefix=warm.prefix;
+            }
+            elseif(options[["asyncPrepare"]]){
+                var planningSpec = ..table.assign({},spec);
+                planningSpec.key = null;
+                plan,planErr = ..thread.invokeAndWait(function(planningSpec){
+                    import hongguo.media.session;
+                    return hongguo.media.session.planSourceSpec(planningSpec);
+                },planningSpec);
+            }
+            else plan,planErr = planOpenedSource(opened);
+            if(!plan) return null,planErr;
+            // A slow preparation may not resurrect a closed/switched session.
+            if(stopped || beganAt !== revision) return null,"SUPERSEDED";
+            if(expiry !== null && !..hongguo.lease.check(expiry)) return null,"LINK_EXPIRED";
+
+            nextGen += 1;
+            var token = "s" ++ tostring(nextGen);
+            var entry = {
+                token = token;
+                generation = nextGen;
+                baseRevision = beganAt;
+                status = "prepared";
+                title = spec[["title"]] : token;
+                kind = opened.kind;
+                path = opened.path;
+                url = opened.url;
+                size = opened.size;
+                etag = opened.etag;
+                httpSpec = opened.httpSpec;
+                representationId = opened.representationId;
+                paceMsPer64KiB = spec[["paceMsPer64KiB"]];
+                expiresAt = expiry;
+                key = key;
+                plan = plan;
+                closed = false;
+            };
+
+            if(prefix){state.set("cache:"++token,prefix);entry.hasPrefix=true;}
+            sessions[token] = entry;
+            publish(); // old active remains valid until commit
+            var candidate = infoFor(entry);
+            candidate.commit = function(accept){ return commitClip(token,accept); };
+            candidate.abort = function(){ return abortClip(token); };
+            candidate.close = function(){ return closeSession(token); };
+            return candidate;
+        };
+
+        // Compatibility for media-kernel/WebView tests. Native playback must use
+        // prepareClip + candidate.commit(accept), never this eager convenience API.
+        var openClip = function(spec){
+            var candidate,err = prepareClip(spec);
+            if(!candidate) return null,err;
+            return candidate.commit();
+        };
+
+        var shutdown = function(){
+            if(stopped) return true;
+            stopped = true;
+            deactivateAll();
+            srv.stop();
+            ..thread.set(tableName,null);
+            return true;
+        };
+
+        return {
+            getPageUrl = function(path="/player.html"){
+                return srv.getUrl(path);
+            };
+            getActive = function(){
+                if(!stopped && currentExpiry !== null && !..hongguo.lease.check(currentExpiry)) deactivateAll();
+                if(currentInfo) return ..table.assign({},currentInfo);
+            };
+            prepareClip = prepareClip;
+            commitClip = commitClip;
+            abortClip = abortClip;
+            openClip = openClip;
+            closeClip = closeSession;
+            stop = shutdown;
+        };
+    };
+}
+
+/**intellisense()
+hongguo.media.session = Generation-scoped local CENC media session server.\n
+hongguo.media.session.createServer(.(options) = Start an owner-thread loopback media server. options.asyncPrepare=true offloads MP4 metadata reads while preserving the owner-thread revision fence. prepareClip(spec) returns a host-only candidate with commit(accept), abort(), close(). commit validates then invokes accept once; truthy ACK activates the source. abort/close are token-scoped. openClip is the legacy eager wrapper.\n
+end intellisense**/

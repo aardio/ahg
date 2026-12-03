@@ -1,0 +1,42 @@
+
+// Native playback transport -> existing authorizedProvider/Resolver/mapper.
+// No new provider framework, no direct mpv URL/key handoff, no network retries.
+
+import hongguo.protocol.openPlayback;
+import hongguo.protocol.openSpade;
+import hongguo.playback.authorizedProvider;
+import hongguo.playback.videoModelMapper;
+namespace hongguo.playback.openProvider {
+    create=function(guest,options){
+        var pairs,e=..hongguo.protocol.openCatalog.devicePairs(guest);if(!pairs)return null,e;
+        if(options===null)options={};
+        var ua=..hongguo.protocol.openRegistration.userAgent(guest.device),fields={};
+        for(_,pair in pairs)fields[pair[1]]=pair[2];
+        // Snapshot identity facade over the actual registered profile. No fake
+        // registration request is made; only the playback half is used here.
+        var profile={id="openhongguo-native-legacy";userAgent=ua;
+            buildPlayback=function(base){
+                var out=..table.assign({},base);
+                for(k,v in fields){if(out[k]!==null&&out[k]!==v)return null,"DEVICE_IDENTITY_MISMATCH";out[k]=v;}
+                return out;
+            };
+            buildHeaders=function(base){
+                if(base!==null)return null,"INVALID_REQUEST_HEADERS";
+                return {["User-Agent"]=ua};
+            }
+        };
+        var client=options.client;
+        if(client===null){client,e=..hongguo.protocol.openPlayback.create(guest);if(!client)return null,e;}
+        if(type(client)!="table"||type(client.fetchEpisode)!="function")return null,"INVALID_PROVIDER";
+        var mapper=..hongguo.playback.videoModelMapper.create({title=options.title;
+            getContentKey=..hongguo.protocol.openSpade.contentKey;sourceOptions=options.sourceOptions});
+        return ..hongguo.playback.authorizedProvider.create({profile=profile;mapResponse=mapper;fetch=function(request){
+            if(request.userAgent!==ua || request.headers["User-Agent"]!==ua)return null,"INVALID_PROFILE";
+            for(k,v in fields)if(request.fields[k]!==v)return null,"INVALID_PROFILE";
+            return client.fetchEpisode(request.clipId);
+        }});
+    };
+}
+/**intellisense()
+hongguo.playback.openProvider.create(.(guest,options) = Concrete native playback provider. Host-only prepare(id,streamId) -> prepared.source. Pass to session.prepareClip; never export prepare to WebView.\n
+end intellisense**/

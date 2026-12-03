@@ -1,0 +1,99 @@
+/* Two-phase close for an independent mpvPlayer.ui window. HWNDs stay on the
+   UI thread and live until libmpv has stopped using its embedded video window. */
+import mpvPlayer;
+
+namespace hongguo.playback.windowClose {
+    // Transfer only the raw handle, never an aardio player/form or its callbacks.
+    var destroyContext=function(ctx,path){
+        var dll=..raw.loadDll(path,"libmpv-2.dll","cdecl");
+        var terminate=dll.api("mpv_terminate_destroy","void(POINTER)","cdecl");
+        terminate(ctx);
+        return 0;
+    };
+
+    create=function(){
+        var retired=0;
+        var attach=function(ui,requestClose){
+            var player=ui[["player"]];
+            if(!ui.isForm || !ui.video || type(player[["context"]])!=="pointer")return null;
+            var waitEvent=player.waitEvent;
+            var notify,dispose=ui.onClose,ui.onDestroy;
+            var retiring=false;
+            var reading=0;
+            var worker,ctx;
+
+            // A host callback can pump messages from inside waitEvent. mpv
+            // owns that event's storage until dispatch returns on this thread.
+            player.waitEvent=function(timeout){
+                if(retiring)return {id=0};
+                reading++;
+                var ok,event=call(waitEvent,player,timeout);
+                reading--;
+                if(!ok)error(event,2);
+                return event;
+            };
+            ui.onClose=function(){
+                if(!retiring)requestClose();
+                return false; // only the successful completion may destroy this HWND
+            };
+            ui.onDestroy=function(){
+                if(worker){..raw.closeHandle(worker);worker=null;}
+                ui.onClose=notify; // keep stock notification for direct DestroyWindow
+                call(dispose,ui);
+            };
+
+            return function(){
+                if(retiring)return;
+                retiring=true;retired++;
+                var video=ui.video;
+                // Deactivation can try to restore fullscreen; only stock
+                // teardown may reparent this target now, without mpv commands.
+                video.fullscreen=lambda() video.restoreFullScreen;
+                var panel;
+                if(ui.getPlaylistPanel)panel=ui.getPlaylistPanel();
+                if(panel && panel.visible)panel.hidePanel(false);
+                ::User32.ShowOwnedPopups(ui.hwnd,0);
+                if(video.restoreFullScreen){
+                    // Fullscreen keeps the video HWND outside its original parent.
+                    // Hide it in place; stock onDestroy restores it after mpv exits.
+                    ::User32.ShowOwnedPopups(video.hwnd,0);
+                    ::User32.ShowWindow(video.hwnd,0);
+                }
+                ::User32.ShowWindow(ui.hwnd,0);
+                ui.setInterval(function(){
+                    if(reading)return;
+                    if(!worker){
+                        if(player.context){
+                            // The stock video-child onDestroy must not destroy
+                            // a handle already handed to the worker.
+                            ctx=player.context;
+                            ui.player,player.context=null,null;
+                            player.$replies.clear();
+                        }
+                        if(ctx){
+                            worker=..thread.create(destroyContext,ctx,..mpvPlayer._dllPath);
+                            if(!worker)return 500; // retry the local allocation, never wait
+                            ctx=null;
+                        }
+                    }
+                    if(worker){
+                        if(!..thread.wait(worker,0))return;
+                        var rc=..thread.getExitCode(worker);
+                        ..raw.closeHandle(worker);worker=null;
+                        // Unknown native state: keep the hidden, bounded slot.
+                        if(rc!==0)return 0;
+                    }
+                    if(::User32.DestroyWindow(ui.hwnd))retired--;
+                    return 0;
+                },25);
+            };
+        };
+        // Permit a new player while one old context drains, but not an unbounded
+        // pile of hidden windows if native shutdown itself never completes.
+        return {attach=attach;canOpen=lambda() retired<2};
+    };
+}
+
+/*****intellisense()
+hongguo.playback.windowClose.create() = Native-only lifetime adapter for mpvPlayer.ui. attach(form,requestClose) intercepts WM_CLOSE and returns an asynchronous retirement function; canOpen() bounds pending native shutdowns.
+end intellisense*****/

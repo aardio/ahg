@@ -1,0 +1,146 @@
+/*
+Native-only list membership. One current generation per ordinary source, one
+handle per related collection, never an ID union.
+*/
+
+import hongguo.app.catalogModel;
+import hongguo.discovery.model;
+import crypt.random;
+namespace hongguo.app.visibleLists {
+    var sources={ ["web.search"]=true;["web.related"]=true;["app.search"]=true;["web.rank"]=true;["web.home"]=true;["app.rank"]=true;["app.recommend"]=true };
+    var valid=..hongguo.app.catalogModel.validId, model=..hongguo.discovery.model;
+    var text=function(v,max){if(type(v)=="string")return ..string.left(v,max,true);return "";};
+    create=function(clock,historyTitle){
+        if(clock===null)clock=..time.stamp;
+        var lifetime=5*60*1000,capacity=64;
+        var fresh=function(stamp,now){return type(stamp)=="number" && stamp<=now && stamp>=now-lifetime;};
+        var nonce=..crypt.random(12);if(!nonce)return null,"SOURCE_UNAVAILABLE";
+        var prefix="view-"++..string.hex(nonce)++"-",slots={},handles={},seq=0;
+        var title=function(handle,sid){
+            if(type(handle)!="string" || !valid(sid))return;
+            var member=handles[[handle]][["members"]][[sid]];
+            if(member)return member;
+            if(historyTitle)return historyTitle(handle,sid);
+        };
+        // Complete public summaries can be reused by future lists; in-flight results must still pass membership.
+        var summaries={},order=[],metricsRevision=1,rankFresh=false;
+        var rankSource="web.rank";
+        var drop=function(source){
+            var slot=slots[[source]];if(!slot)return false;
+            handles[slot.handle]=null;slots[source]=null;
+            if(source===rankSource){rankFresh=false;metricsRevision++;}
+            return true;
+        };
+        var expire=function(now){
+            if(rankFresh && !fresh(slots[[rankSource]][["observedAt"]],now)){rankFresh=false;metricsRevision++;}
+            for(i=#order;1;-1){
+                var id=order[i];if(fresh(summaries[id].observedAt,now))continue;
+                summaries[id]=null;..table.remove(order,i);metricsRevision++;
+            }
+        };
+        return {
+            publish=function(source,rows,appendRef){
+                if(type(source)!="string" || !sources[source])return null,"INVALID_ACTION";
+                var sections;
+                if(source==="web.home" && ..table.isArray(rows[["sections"]])){sections=rows.sections;rows=rows.items;}
+                if(!..table.isArray(rows))return null,"INVALID_RESPONSE";
+                var slot;
+                if(appendRef!==null){
+                    // A growing related collection keeps its own handle so an
+                    // already selected member remains valid while new seasons arrive.
+                    if(source==="web.related")slot=handles[appendRef];
+                    elseif(source==="app.recommend")slot=slots[source];
+                    if(slot[["source"]]!==source || slot.handle!==appendRef)return null,"LIST_NOT_FOUND";
+                }
+                else {
+                    seq++;slot={handle=prefix++tostring(seq);members={};observations={};count=0;source=source};
+                }
+                var items=[],members=slot.members,observations=slot.observations,stamp=clock();
+                var limit=sections ? 16*64 : source==="app.recommend" ? 500 : source==="web.related" ? 51 : 50;
+                for(i=1;..math.min(#rows,limit)){
+                    if(slot.count>=limit)break;
+                    var row=rows[i],sid=row[["id"]];if(!valid(sid) || members[sid])continue;
+                    var item={id=sid;title=text(row.title,256);description=text(row.description,4000);episodeCount=model.count(row.episodeCount)};
+                    if(!#item.title)continue;
+                    item.coverJpeg=..hongguo.app.catalogModel.publicCover(row.coverJpeg);
+                    if(source!=="app.search"){
+                        item.rank=model.count(row.rank);
+                        if(type(row.sectionName)=="string" && #row.sectionName)item.sectionName=text(row.sectionName,32);
+                        if(..table.isArray(row.tags) && #row.tags){
+                            var tags=[];for(_,t in row.tags)if(type(t)=="string" && #t){..table.push(tags,text(t,24));if(#tags>=5)break;}
+                            if(#tags)item.tags=tags;
+                        }
+                        if(..table.isArray(row.statusTags) && #row.statusTags){
+                            var st=[];for(_,t in row.statusTags)if(type(t)=="string" && #t){..table.push(st,text(t,16));if(#st>=2)break;}
+                            if(#st)item.statusTags=st;
+                        }
+                        var observation={id=sid;source=source;scope="series";countAccuracy="source-display";observedAt=stamp};
+                        for(_,k in ["heatText","scoreText","favoriteText","likeText"])if(type(row[k])=="string" && #row[k]){
+                            item[k]=text(row[k],256);observation[k]=item[k];observations[sid]=observation;
+                        }
+                    }
+                    members[sid]=item.title;slot.count++;..table.push(items,item);
+                }
+                if(appendRef===null){
+                    // The related-search cache owns each handle and retires it on eviction.
+                    if(source!=="web.related"){drop(source);slots[source]=slot;}
+                    slot.observedAt=stamp;handles[slot.handle]=slot;
+                }
+                if(source===rankSource){rankFresh=true;metricsRevision++;}
+                var view={listRef=slot.handle;source=source;observedAt=stamp;items=items};
+                if(sections){
+                    view.sections=[];
+                    for(i=1;..math.min(#sections,16)){
+                        var sec=sections[i],name=text(sec[["name"]],32),src=sec[["ids"]];
+                        if(!#name || !..table.isArray(src))continue;
+                        var ids=[],seen={};for(j=1;..math.min(#src,64)){
+                            var id=src[j];if(valid(id) && members[id] && !seen[id]){..table.push(ids,id);seen[id]=true;}
+                        }
+                        ..table.push(view.sections,{name=name;ids=ids});
+                    }
+                }
+                return view;
+            };
+            contains=function(handle,sid){return !!title(handle,sid);};
+            title=title;
+            dropRelated=function(handle){
+                if(handles[[handle]][["source"]]!=="web.related")return false;
+                handles[handle]=null;return true;
+            };
+            observeSummary=function(handle,sid,data){
+                if(!title(handle,sid))return null,"LIST_NOT_FOUND";
+                var s=data[["social"]];
+                if(data[["id"]]!==sid || data.source!=="web.series" || s[["scope"]]!=="series" || s.countAccuracy!=="website-display" || !fresh(data.observedAt,clock()))return null,"INVALID_RESPONSE";
+                expire(clock());
+                var older=summaries[sid];if(older && older.observedAt>data.observedAt)return null,"SUPERSEDED";
+                var obs={id=sid;source="web.series";scope="series";countAccuracy="website-display";observedAt=data.observedAt};
+                for(_,k in ["favorites","likes","ratingCount","reviewCount"])obs[k]=model.count(s[k]);
+                if(type(s.rating)=="number" && s.rating>=0 && s.rating<=10)obs.rating=s.rating;
+                var heat=text(data.heatText,96);if(#heat)obs.heatText=heat;
+                if(older)..table.remove(order,..table.find(order,sid));
+                elseif(#order>=capacity){var evicted=..table.shift(order);summaries[evicted]=null;}
+                ..table.push(order,sid);summaries[sid]=obs;metricsRevision++;return true;
+            };
+            hasSummary=function(handle,sid){
+                return !!title(handle,sid) && fresh(summaries[[sid]][["observedAt"]],clock());
+            };
+            pollMetrics=function(since){
+                expire(clock());
+                if(since===metricsRevision)return {revision=since;unchanged=true};
+                var ranked={};if(rankFresh)ranked=..table.clone(slots[rankSource].observations);
+                return {revision=metricsRevision;ranked=ranked;summaries=..table.clone(summaries)};
+            };
+            observations=function(handle,sid){
+                if(!title(handle,sid))return null,"LIST_NOT_FOUND";
+                var values=[],now=clock();
+                for(_,source in ["web.rank","web.home","app.rank","app.recommend","app.search"]){
+                    var o=slots[[source]][["observations"]][[sid]];
+                    if(o && fresh(o.observedAt,now))..table.push(values,..table.clone(o));
+                }
+                var summary=summaries[sid];
+                if(summary && fresh(summary.observedAt,now))..table.push(values,..table.clone(summary));return values;
+            };
+            drop=drop;
+        };
+    };
+}

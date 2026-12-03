@@ -1,0 +1,43 @@
+
+// Local startup recovery. Never touches the account, history or browser store.
+
+import hongguo.protocol.openCatalog;
+import fsys.atomicFile;
+import fsys.file;
+namespace hongguo.app.deviceProfile {
+    var catalog=..hongguo.protocol.openCatalog,registration=..hongguo.protocol.openRegistration;
+    needsSetup=function(code){
+        return code==="PROFILE_NOT_READY" || code==="PROFILE_DECRYPT_FAILED" || code==="INVALID_PROFILE"
+            || code==="NO_GUEST_IDENTITY" || code==="GUEST_TICKET_MISSING";
+    };
+    openLocal=function(options){
+        return catalog.loadProfile(options[["path"]]);
+    };
+    ensure=function(options){
+        var path=options[["path"]]:catalog.defaultProfilePath();
+        var profile,code=catalog.loadProfile(path);
+        if(profile || !needsSetup(code) || options[["initialize"]]!==true)return profile,code;
+        if(options.blocked)return null,"PROFILE_ACCOUNT_RESET_FAILED";
+        if(!..io.createDir(..io.splitpath(path).dir))return null,"PROFILE_SAVE_FAILED";
+        var lock=..fsys.file(path++".lock","w+D",0);
+        if(!lock)return null,"PROFILE_SETUP_BUSY";
+        var ok,result,err=call(function(){
+            var existing,e=catalog.loadProfile(path);
+            if(existing || !needsSetup(e))return existing,e;
+            var fresh;fresh,e=registration.newProfile();if(!fresh)return null,e;
+            // One attempt, no polling, device rotation or fallback on a platform refusal.
+            fresh,e=registration.register(fresh,{transport=options.transport});
+            if(!fresh)return null,e;
+            var valid;valid,e=catalog.validateGuest(fresh);if(!valid)return null,e;
+            var sealed=..crypt.protectData.encrypt(..JSON.stringify({phase="ready";profile=fresh}),"hongguo anonymous profile",false,1);
+            if(!sealed)return null,"PROFILE_SAVE_FAILED";
+            var saved=..fsys.atomicFile.write(path,sealed,{flush=true;replaceExisting=true});
+            if(saved.pending)saved.pending.close();
+            if(!saved.committed)return null,"PROFILE_SAVE_FAILED";
+            return fresh;
+        },null);
+        lock.close();
+        if(!ok)return null,"SOURCE_UNAVAILABLE";
+        return result,err;
+    };
+}

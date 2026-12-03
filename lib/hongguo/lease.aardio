@@ -1,0 +1,11 @@
+/*
+A required, exclusive deadline in whole Unix seconds. Omission is not a grant.
+*/
+namespace hongguo.lease {
+    check = function(expiresAt,now){
+        if(type(expiresAt) != "number" || !(expiresAt >= 0 && expiresAt <= 253402300799) || expiresAt%1 != 0) return null,"INVALID_MODEL";
+        if(now === null) now = ..time.stamp()/1000;
+        if(now >= expiresAt) return null,"LINK_EXPIRED";
+        return true;
+    };
+}

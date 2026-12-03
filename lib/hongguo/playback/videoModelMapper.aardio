@@ -1,0 +1,212 @@
+/*
+Explicit, offline TTVideoEngine video_model response mapper.
+Field contract reference: research/openhongguo-main/internal/protocol/parse.go
+(Apache-2.0). No platform request, device registration, or key derivation here.
+*/
+
+import JSON;
+import crypt;
+import hongguo.lease;
+
+namespace hongguo.playback.videoModelMapper {
+    var object = function(value){
+        return type(value) == "table" && !..table.isArrayLike(value);
+    };
+    var text = function(value){
+        return type(value) == "string" && #value > 0;
+    };
+    var integer = function(value){
+        if(type(value) == "string"){
+            if(!..string.match(value,"^\d+$")) return null;
+            value = (tonumber(value));
+        }
+        if(type(value) == "number" && value%1 == 0 && value >= 0 && value <= 9007199254740991) return value;
+        return null;
+    };
+    var parseObject = function(value){
+        if(type(value) == "string"){
+            if(#value > 2*1024*1024) return null;
+            value = ..JSON.tryParse(value);
+        }
+        return object(value) ? value : null;
+    };
+    var present = function(value){
+        if(value === null || value === false || value === 0 || value === "") return false;
+        if(type(value) == "table"){
+            for(k,v in value) return true;
+            return false;
+        }
+        return true;
+    };
+    var flag = function(value){
+        return value === true || value === 1 || value === "1" || value === "true";
+    };
+    var field = function(item,name){
+        var value = item[["video_meta"]][[name]];
+        if(value === null || value === "" || value === 0) value = item[name];
+        return value;
+    };
+    var expiryOf = function(video,entry,data){
+        var expiry;
+        // Multiple declared deadlines must not extend each other.
+        for(i,level in [video,entry,data]){
+            for(j,name in ["url_expire","expire_time"]){
+                var rawValue = level[name];
+                if(rawValue !== null && rawValue !== ""){
+                    var value = integer(rawValue);
+                    if(value === null || value > 253402300799) return null,"INVALID_SOURCE";
+                    if(value > 0 && (expiry === null || value < expiry)) expiry = value;
+                }
+            }
+        }
+        if(expiry === null) return null,"INVALID_SOURCE";
+        var ok,err = ..hongguo.lease.check(expiry);
+        if(!ok) return null,err;
+        return expiry;
+    };
+    var mediaUrl = function(value){
+        if(!text(value) || #value > 65536) return null,"INVALID_SOURCE";
+        if(..string.left(value,8) === "https://") return value;
+        // Only plain HTTPS and ordinary Base64(HTTPS) are implemented.
+        // Encrypted/seeded URLs are not guessed or silently rewritten.
+        if(#value%4 != 0 || !..string.match(value,"^[A-Za-z0-9+/]+={0,2}$")) return null,"INVALID_SOURCE";
+        var decoded = ..crypt.decodeBin(value,,1/*_CRYPT_STRING_BASE64*/);
+        if(type(decoded) != "string" || ..string.left(decoded,8) !== "https://") return null,"INVALID_SOURCE";
+        return decoded;
+    };
+
+    create = function(options){
+        if(options === null) options = {};
+        if(!object(options)) return null,"INVALID_MAPPER";
+        var title = options.title;
+        if(title !== null && !text(title)) return null,"INVALID_MAPPER";
+        var getContentKey = options.getContentKey;
+        if(getContentKey !== null && type(getContentKey) != "function") return null,"INVALID_MAPPER";
+        var sourceOptions = options.sourceOptions;
+        if(sourceOptions === null) sourceOptions = {};
+        if(!object(sourceOptions)) return null,"INVALID_MAPPER";
+        sourceOptions = ..table.assign({},sourceOptions);
+
+        return function(clipId,raw,userAgent){
+            if(!text(clipId) || #clipId > 64 || !..string.match(clipId,"^[A-Za-z0-9_-]+$")) return null,"INVALID_ID";
+            var envelope = parseObject(raw);
+            if(!envelope) return null,"INVALID_MODEL";
+            if(envelope.code !== null && envelope.code !== 0 && envelope.code !== "0") return null,"PROVIDER_UNAVAILABLE";
+            var data = envelope.data;
+            if(!object(data)) return null,"INVALID_MODEL";
+
+            var entry;
+            if(data.video_model !== null) entry = data;
+            elseif(data["1004"] !== null){
+                if(!object(data["1004"])) return null,"INVALID_MODEL";
+                entry = data["1004"][[clipId]];
+            }
+            else entry = data[[clipId]];
+            if(!object(entry)) return null,"CLIP_NOT_FOUND";
+            if(flag(entry.disable_play)) return null,"PLAYBACK_DENIED";
+            var video = parseObject(entry.video_model);
+            if(!video) return null,"INVALID_MODEL";
+            if(video.status !== null && video.status !== 10 && video.status !== "10") return null,"PROVIDER_UNAVAILABLE";
+
+            var list = video.video_list;
+            if(type(list) != "table"){
+                if(video.dynamic_video !== null) return null,"UNSUPPORTED_STREAM";
+                return null,"INVALID_MODEL";
+            }
+            var indexed = ..table.isArrayLike(list);
+            var keys = [];
+            if(indexed){
+                var count = ..table.len(list);
+                if(count > 64) return null,"INVALID_MODEL";
+                for(i=1,count) ..table.push(keys,i);
+            }
+            else {
+                for(k,v in list){
+                    if(type(k) != "string" || !#k || #k > 60 || !..string.match(k,"^[A-Za-z0-9_-]+$")) return null,"INVALID_MODEL";
+                    ..table.push(keys,k);
+                    if(#keys > 64) return null,"INVALID_MODEL";
+                }
+                ..table.sort(keys,lambda(next) owner < next);
+            }
+            if(!#keys){
+                if(video.dynamic_video !== null) return null,"UNSUPPORTED_STREAM";
+                return null,"INVALID_MODEL";
+            }
+
+            var model = {version=1;clipId=clipId;title=title : clipId;streams=[]};
+            var selectedItems = {};
+            for(i,k in keys){
+                var item = list[k];
+                if(!object(item) || (item.video_meta !== null && !object(item.video_meta))) return null,"INVALID_MODEL";
+                var codec = field(item,"codec_type");
+                if(!text(codec)) return null,"INVALID_MODEL";
+                // Conflicting structural codec declarations fail closed.
+                var nestedCodec = item[["video_meta"]][["codec_type"]];
+                if(text(nestedCodec) && text(item.codec_type)
+                    && ..string.lower(nestedCodec) !== ..string.lower(item.codec_type)) return null,"INVALID_MODEL";
+
+                var id = indexed ? ("v" ++ tostring(i)) : ("v_" ++ k);
+                var mime = "video/mp4";
+                var vtype = field(item,"vtype");
+                if(vtype === "dash") mime = "application/dash+xml";
+                elseif(vtype === "m3u8" || vtype === "hls" || present(item.hls) || text(item.m3u8)) mime = "application/vnd.apple.mpegurl";
+                var stream = {id=id;mimeType=mime;codec_type=codec};
+                var definition = field(item,"definition");
+                if(!text(definition) && !indexed) definition = k;
+                if(text(definition)) stream.definition = definition;
+                var quality = integer(field(item,"quality"));
+                if(quality !== null && quality > 0) stream.quality = quality;
+                var width,height = integer(field(item,"vwidth")),integer(field(item,"vheight"));
+                if(width && height){ stream.width,stream.height = width,height; }
+                var bitrate = integer(field(item,"bitrate"));
+                if(bitrate !== null && bitrate > 0) stream.bitrate = bitrate;
+                ..table.push(model.streams,stream);
+                selectedItems[id] = item;
+            }
+
+            return {
+                model=model;
+                resolveSource=function(streamId){
+                    var item = selectedItems[[streamId]];
+                    if(!item) return null,"STREAM_NOT_FOUND";
+                    if(flag(item.disable_play)) return null,"PLAYBACK_DENIED";
+                    var expiresAt,expiryErr = expiryOf(video,entry,data);
+                    if(expiresAt === null) return null,expiryErr;
+                    var url,urlErr = mediaUrl(item.main_url);
+                    if(!url) return null,urlErr;
+                    var size = integer(field(item,"size"));
+                    if(!size) return null,"INVALID_SOURCE";
+                    var info = item.encrypt_info;
+                    var method = item.encryption_method;
+                    if(!text(method)) method = info[["encryption_method"]];
+                    var protected = present(info) || present(item.gear_des_key) || present(item.spade_a)
+                        || present(item.kid) || present(item.check_info) || present(method) || flag(item.encrypt);
+                    var key;
+                    if(protected){
+                        if(method !== "cenc-aes-ctr") return null,"UNSUPPORTED_ENCRYPTION";
+                        if(!getContentKey) return null,"CONTENT_KEY_REQUIRED";
+                        var keyErr;
+                        key,keyErr = getContentKey({
+                            clipId=clipId;streamId=streamId;videoId=video.video_id;
+                            keyId=info[["kid"]] : item.kid;
+                            wrappedKey=info[["spade_a"]] : item.spade_a
+                        });
+                        if(key === null) return null,keyErr : "CONTENT_KEY_REQUIRED";
+                        if(type(key) != "string" || #key != 16) return null,"INVALID_SOURCE";
+                    }
+                    return {
+                        url=url;size=size;expiresAt=expiresAt;userAgent=userAgent;key=key;
+                        headers=sourceOptions.headers;referer=sourceOptions.referer;proxy=sourceOptions.proxy;
+                        maxRedirects=sourceOptions.maxRedirects;connectTimeout=sourceOptions.connectTimeout;
+                        requestTimeout=sourceOptions.requestTimeout;receiveTimeout=sourceOptions.receiveTimeout
+                    };
+                }
+            };
+        };
+    };
+}
+
+/**intellisense()
+hongguo.playback.videoModelMapper = Offline explicit mapper for classic video_model MP4 responses. No network, device registration, signature, or key derivation.\n
+hongguo.playback.videoModelMapper.create(.(options) = Returns mapResponse(clipId,raw,userAgent) for authorizedProvider. Optional title, sourceOptions, getContentKey(context). Sources and key access are deferred until Resolver selection. Dynamic/DASH/HLS and encrypted URLs are not supported.\n
+end intellisense**/

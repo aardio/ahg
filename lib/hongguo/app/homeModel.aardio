@@ -1,0 +1,51 @@
+/*
+Display projection; the only URLs that may leave it are public poster thumbnails.
+*/
+import hongguo.app.catalogModel;
+import hongguo.discovery.model;
+namespace hongguo.app.homeModel {
+    project=function(source,page){
+        if(page[["source"]]!==source || !..table.isArray(page.items))return null,"INVALID_RESPONSE";
+        var out=[],seen={};
+        var cleanTags=function(list,limit){
+            var tags=[];if(!..table.isArray(list))return tags;
+            for(_,t in list){if(type(t)==="string" && #t){..table.push(tags,..string.left(t,24,true));if(#tags>=limit)break;}}
+            return tags;
+        };
+        var add=function(v,secName){
+            var id=v[["id"]];if(!..hongguo.app.catalogModel.validId(id) || seen[id] || type(v.title)!="string" || !#v.title)return false;
+            var row={id=id;title=..string.left(v.title,256,true);episodeCount=..hongguo.discovery.model.count(v.episodeCount)};
+            row.coverJpeg=..hongguo.app.catalogModel.publicCover(v.coverJpeg);
+            if(type(v.description)=="string")row.description=..string.left(v.description,512,true);
+            if(source==="web.rank" || source==="app.rank")row.rank=..hongguo.discovery.model.count(v.rank);
+            if(type(secName)==="string" && #secName)row.sectionName=..string.left(secName,32,true);
+            var tags=cleanTags(v[["tags"]],5);if(#tags)row.tags=tags;
+            var st=cleanTags(v[["statusTags"]],2);if(#st)row.statusTags=st;
+            for(_,k in ["heatText","scoreText","favoriteText","likeText"])if(type(v[k])==="string" && #v[k])row[k]=..string.left(v[k],128,true);
+            seen[id]=true;..table.push(out,row);return true;
+        };
+        if(source==="web.home"){
+            if(!..table.isArray(page.sections))return null,"INVALID_RESPONSE";
+            var sections=[];
+            for(i=1;..math.min(16,#page.sections)){
+                var sec=page.sections[i],items=sec[["items"]],name=sec[["name"]];
+                if(!..table.isArray(items) || type(name)!=="string" || !#name)continue;
+                var ids=[],localSet={};
+                for(j=1;..math.min(64,#items)){
+                    var v=items[j],id=v[["id"]];
+                    if(!..hongguo.app.catalogModel.validId(id) || localSet[id])continue;
+                    if(!seen[id] && !add(v,name))continue;
+                    localSet[id]=true;..table.push(ids,id);
+                }
+                ..table.push(sections,{name=..string.left(name,32,true);ids=ids});
+            }
+            // Shared IDs keep their membership and position in every original section.
+            return {items=out;sections=sections};
+        }
+        else {
+            var limit=source==="app.recommend" ? 500 : 50;
+            for(_,v in page.items){add(v);if(#out>=limit)break;}
+        }
+        return out;
+    };
+}

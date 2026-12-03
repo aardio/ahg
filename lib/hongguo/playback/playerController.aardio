@@ -1,0 +1,215 @@
+/*
+Native mpv orchestration. prepareSource returns a HOST-ONLY transaction:
+{url, token, generation, title, streamId, commit(accept), abort(), close()}.
+commit validates first, invokes accept exactly once, then activates without IO.
+abort/close MUST be scoped to that handle, never a global session close.
+*/
+
+import mpvPlayer.ui;
+import hongguo.playback.windowClose;
+
+namespace hongguo.playback.playerController {
+    var publicError = function(code){
+        if(code === "INVALID_ID" || code === "CLIP_NOT_FOUND" || code === "STREAM_NOT_FOUND"
+            || code === "UNSUPPORTED_STREAM" || code === "UNSUPPORTED_CODEC" || code === "NO_DESKTOP_QUALITY"
+            || code === "INVALID_MODEL" || code === "MODEL_UNAVAILABLE" || code === "PLAYBACK_DENIED"
+            || code === "LINK_EXPIRED" || code === "CATALOG_TIMEOUT" || code === "CATALOG_UNAVAILABLE"
+            || code === "PROVIDER_TIMEOUT" || code === "PROVIDER_UNAVAILABLE"
+            || code === "INVALID_SOURCE" || code === "INVALID_SOURCE_HEADERS"
+            || code === "CONTENT_KEY_REQUIRED" || code === "UNSUPPORTED_ENCRYPTION") return code;
+        return "SOURCE_UNAVAILABLE";
+    };
+
+    var projectState = function(active,hasPlayer){
+        if(!active) return {
+            active=false;
+            hasPlayer=hasPlayer ? true : false
+        };
+        return {
+            active=true;
+            hasPlayer=hasPlayer ? true : false;
+            clipId=active.clipId;
+            streamId=active.streamId;
+            title=active.title;
+            token=active.token;
+            generation=active.generation
+        };
+    };
+
+    create = function(parent,options){
+        if(type(options) != "table" || type(options.prepareSource) != "function") return null,"INVALID_CONTROLLER";
+        if(options.playerFactory !== null && type(options.playerFactory) != "function") return null,"INVALID_CONTROLLER";
+        var prepareSource = options.prepareSource;
+        var playerFactory = options.playerFactory : ..mpvPlayer.ui;
+        var closeWindows = ..hongguo.playback.windowClose.create();
+        var playerUi,retireWindow,active;
+        var pending = {};
+        var intent,uiEpoch = 0,0;
+        var submitting,closing,closeRequested,destroyed = false,false,false,false;
+
+        // These are plug-in resource boundaries: contain cleanup errors, bind owner,
+        // and never fall back to a global close when a handle is absent/stale.
+        var release = function(source,method){
+            if(type(source) != "table") return;
+            var fn = source[[method]];
+            if(type(fn)=="function") return call(fn,source);
+        };
+        var finishClose = function(){
+            closing = true;
+            closeRequested = false;
+            uiEpoch++;
+            var ui,retire,previous,candidates = playerUi,retireWindow,active,pending;
+            playerUi,retireWindow,active,pending = null,null,null,{};
+            // Drop late events and cancel readers before starting native shutdown.
+            for(k,source in candidates) release(source,"abort");
+            if(previous) release(previous.source,"close");
+            if(retire) call(retire,null);
+            elseif(ui) call(ui.close,ui);
+            closing = false;
+        };
+        var requestClose = function(){
+            intent++;
+            closeRequested = true;
+            // loadFile can synchronously call onError. Defer destruction until it
+            // returns, so a nested close cannot free a native context still in use.
+            if(!submitting && !closing) finishClose();
+            return true;
+        };
+        var ensurePlayer = function(started,source){
+            if(playerUi) return playerUi;
+            uiEpoch++;
+            var bornAt = uiEpoch;
+            // A retired window can still deliver queued native media events.
+            // Fence ALL callbacks, not only close, before exposing them to the app.
+            var forward = function(fn){
+                return function(...){
+                    if(bornAt !== uiEpoch || destroyed || closing) return;
+                    if(type(fn)=="function") return fn(...);
+                };
+            };
+            var userClose=function(windowGone){
+                if(bornAt !== uiEpoch || destroyed || closing || closeRequested) return;
+                if(windowGone) playerUi,retireWindow=null,null;
+                requestClose();
+                if(options.onUserClose) options.onUserClose();
+            };
+            var portrait = true;
+            if(options.portrait !== null) portrait = options.portrait ? true : false;
+            var made = playerFactory(null,{
+                title=source.title : options.title : "红果桌面播放器";
+                mediaInfo=source.mediaInfo;
+                portrait=portrait;
+                autoOrientation=options.autoOrientation;
+                playerOptions=options.playerOptions;
+                onMediaLoaded=forward(options.onMediaLoaded);
+                onEndFile=forward(options.onEndFile);
+                onEof=forward(options.onEof);
+                onPlaybackRestart=forward(options.onPlaybackRestart);
+                onError=forward(options.onError);
+                onClose=function(){userClose(true);}
+            });
+            var retire=made ? closeWindows.attach(made,function(){userClose(false);}) : null;
+            if(started !== intent || destroyed || bornAt !== uiEpoch){
+                if(retire) call(retire,null);
+                elseif(made) call(made.close,made);
+                return null;
+            }
+            playerUi,retireWindow=made,retire;
+            return made;
+        };
+
+        var openEpisode = function(clipId,streamId,resumeStart,stillCurrent){
+            if(destroyed) return {errorCode="CONTROLLER_CLOSED"};
+            // Only the short native ACK/commit section is non-reentrant. Slow
+            // preparation is supersedable; a nested submit is explicitly rejected.
+            if(submitting || closing || (!playerUi && !closeWindows.canOpen())) return {errorCode="PLAYER_BUSY"};
+            intent++;
+            var started = intent;
+            var ok,source,sourceErr = call(prepareSource,null,clipId,streamId);
+            if(started !== intent || destroyed){
+                release(source,"abort");
+                return {errorCode="SUPERSEDED"};
+            }
+            if(!ok || !source) return {errorCode=publicError(ok ? sourceErr : null)};
+            if(type(source) != "table") return {errorCode="SOURCE_UNAVAILABLE"};
+            if(source.errorCode){
+                release(source,"abort");
+                return {errorCode=publicError(source.errorCode)};
+            }
+            if(type(source.url) != "string" || !#source.url || type(source.commit) != "function"
+                || type(source.abort) != "function" || type(source.close) != "function"){
+                release(source,"abort");
+                return {errorCode="SOURCE_UNAVAILABLE"};
+            }
+            pending[started] = source;
+            submitting = true;
+            var didCommit,installed = false,false;
+            // Contain exceptions at the injected player/transaction boundary and
+            // always leave the short submission section before processing close.
+            var submitOk,result = call(function(){
+                var ui = ensurePlayer(started,source);
+                if(started !== intent || destroyed) return {errorCode="SUPERSEDED"};
+                if(!ui) return {errorCode="PLAYER_LOAD_FAILED"};
+                if(started !== intent || playerUi !== ui) return {errorCode="SUPERSEDED"};
+                var committed,commitErr = source.commit(function(){
+                    if(started !== intent || destroyed || playerUi !== ui) return false;
+                    if(stillCurrent && !stillCurrent())return false;
+                    // mpv loadfile's per-file start option: no late seek can hit a replacement input.
+                    var fileOptions;if(type(resumeStart)==="number" && resumeStart>0)fileOptions={start=..math.floor(resumeStart)};
+                    var accepted = ui.loadFile(source.url,fileOptions,true,source.title : clipId,source.mediaInfo);
+                    if(started !== intent || destroyed || playerUi !== ui) return false;
+                    return accepted;
+                });
+                if(!committed){
+                    if(commitErr === "PLAYER_LOAD_FAILED" || commitErr === "SUPERSEDED" || commitErr === "LINK_EXPIRED") return {errorCode=commitErr};
+                    return {errorCode="SOURCE_COMMIT_FAILED"};
+                }
+                didCommit = true;
+                if(started !== intent || destroyed) return {errorCode="SUPERSEDED"};
+                var previous = active;
+                active = {
+                    clipId=clipId;streamId=streamId : source.streamId : "";
+                    title=source.title : clipId;token=source.token : "";
+                    generation=source.generation : 0;source=source
+                };
+                installed = true;
+                if(previous) release(previous.source,"close");
+                // First show follows accepted input + its orientation, never a blank
+                // fallback landscape window. UI defers unknown dimensions itself.
+                ui.show(4/*_SW_SHOWNOACTIVATE*/);
+                if(started !== intent || destroyed) return {errorCode="SUPERSEDED"};
+                return projectState(active,true);
+            },null);
+            submitting = false;
+            pending[started] = null;
+            if(closeRequested) finishClose();
+            if(!installed){
+                release(source,"abort");
+                if(didCommit) release(source,"close");
+            }
+            if(started !== intent || destroyed) return {errorCode="SUPERSEDED"};
+            if(!submitOk) return {errorCode="PLAYER_LOAD_FAILED"};
+            return result;
+        };
+
+        return {
+            openEpisode=openEpisode;
+            closeEpisode=function(){
+                if(destroyed) return true;
+                return requestClose();
+            };
+            getPlaybackState=function(){ return projectState(active,playerUi !== null); };
+            getPlayerWindow=function(){ return playerUi; };
+            destroy=function(){
+                if(destroyed) return true;
+                destroyed = true;
+                return requestClose();
+            }
+        };
+    };
+}
+
+/**intellisense()
+hongguo.playback.playerController = Owns one reusable mpvPlayer.ui and one active media source.\n
+hongguo.playback.playerController.create(.(parent,options) = options.prepareSource(clipId,streamId) returns a private transaction {url,commit(accept),abort(),close()} or null,error. commit activates only after a truthy player command ACK; cleanup is handle-scoped. options.playerFactory is an optional test seam. Never pass an eager openSource.\n
+end intellisense**/

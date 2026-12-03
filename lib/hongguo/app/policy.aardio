@@ -1,0 +1,39 @@
+/* Shared business error policy. No UI, transport or credentials. */
+namespace hongguo.app.policy {
+    var errors={};
+    for(_,code in ["PROFILE_NOT_READY","PROFILE_DECRYPT_FAILED","NO_GUEST_IDENTITY","GUEST_TICKET_MISSING",
+        "PROFILE_READ_FAILED","PROFILE_SAVE_FAILED","PROFILE_SETUP_BUSY","PROFILE_ACCOUNT_RESET_FAILED","REGISTRATION_REJECTED","ANONYMOUS_LIMITED",
+        "INVALID_PROFILE","NETWORK_ERROR","EMPTY_RESPONSE","RESPONSE_TOO_LARGE","INVALID_RESPONSE","INVALID_REQUEST",
+        "AUTHENTICATION_REQUIRED","PAYMENT_REQUIRED","ACCESS_DENIED","ACCESS_RESTRICTED","CHALLENGE_REQUIRED",
+        "RATE_LIMITED","CLIENT_REJECTED","DEVICE_REJECTED","CONTENT_UNAVAILABLE","SERVICE_REJECTED","HTTP_ERROR",
+        "REDIRECT_REFUSED","UNSUPPORTED_CONTENT_ENCODING","INVALID_QUERY","INVALID_SERIES_ID","SERIES_MISMATCH",
+        "END_OF_LIST","INVALID_ID","CLIP_NOT_FOUND","STREAM_NOT_FOUND","UNSUPPORTED_CODEC","NO_DESKTOP_QUALITY",
+        "INVALID_MODEL","INVALID_SOURCE","INVALID_SOURCE_HEADERS","PLAYBACK_DENIED","UNSUPPORTED_STREAM",
+        "CONTENT_KEY_REQUIRED","UNSUPPORTED_ENCRYPTION","SOURCE_UNAVAILABLE","PROVIDER_UNAVAILABLE","LINK_EXPIRED",
+        "PLAYER_LOAD_FAILED","SOURCE_COMMIT_FAILED","SUPERSEDED","CONTROLLER_CLOSED","PLAYER_BUSY",
+        "INVALID_OPTIONS","INVALID_SELECTOR","INVALID_OFFSET","INVALID_CURSOR","CURSOR_KIND_MISMATCH",
+        "INVALID_EPISODE_ID","EPISODE_MISMATCH","EPISODE_NOT_FOUND","INVALID_COUNT","INVALID_ACTION",
+        "NO_ROUTER_DATA","INVALID_ROUTER_DATA","AMBIGUOUS_RESPONSE","BUSY","SERVICE_CLOSED","INTERNAL_ERROR",
+        "LIST_NOT_FOUND","RESOURCE_LIMIT","DIRECTORY_REQUIRED","PAGINATION_LIMIT","CURSOR_LOOP"] ) errors[code]=true;
+    safeError=function(code,fallback="SOURCE_UNAVAILABLE"){
+        if(type(code)=="string" && errors[code])return code;
+        return fallback;
+    };
+    // A suggestion, never proof that an anonymous quota caused the failure.
+    suggestLogin=function(code){
+        return code==="AUTHENTICATION_REQUIRED" || code==="ANONYMOUS_LIMITED" || code==="PLAYBACK_DENIED"
+            || code==="SOURCE_UNAVAILABLE" || code==="PROVIDER_UNAVAILABLE" || code==="INVALID_SOURCE"
+            || code==="INVALID_MODEL" || code==="INVALID_RESPONSE" || code==="EMPTY_RESPONSE"
+            || code==="CLIP_NOT_FOUND" || code==="STREAM_NOT_FOUND" || code==="CONTENT_UNAVAILABLE"
+            || code==="SERVICE_REJECTED" || code==="LINK_EXPIRED";
+    };
+    restricted=function(code){
+        return code==="AUTHENTICATION_REQUIRED" || code==="PAYMENT_REQUIRED" || code==="ACCESS_DENIED"
+            || code==="ACCESS_RESTRICTED" || code==="CHALLENGE_REQUIRED" || code==="RATE_LIMITED"
+            || code==="CLIENT_REJECTED" || code==="DEVICE_REJECTED";
+    };
+}
+/*****intellisense()
+hongguo.app.policy.safeError(code) = 固定白名单错误码；不输出底层异常/凭据
+hongguo.app.policy.restricted(code) = 需要停止后续请求的访问限制
+end intellisense*****/

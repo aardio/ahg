@@ -1,0 +1,96 @@
+/* One low-priority task per window. Resolve via the existing read-only playback
+   worker; the foreground never waits for this task or retries a denied request. */
+import thread.channel;
+import thread.event;
+import hongguo.app.requestGate;
+import hongguo.lease;
+namespace hongguo.app.episodePrefetch {
+    var ttl=75000;
+    create=function(factory,config,key){
+        var candidate,work,handle;
+        var cfg=..table.assign({},config);
+        cfg.enableWatch=false;cfg.enableContent=false;
+        if(cfg.profileSetup)cfg.profileSetup=..table.assign({},cfg.profileSetup,{initialize=false});
+        var discard=function(){
+            if(!candidate)return;
+            candidate.cancel.set();
+            if(candidate!==work)candidate.cancel.close();
+            candidate=null;
+        };
+        var poll=function(){
+            if(handle){
+                var done=::Kernel32.WaitForSingleObject(handle,0)===0;
+                while(work.output.len()){
+                    var r=work.output.receive(0);
+                    if(!r)break;
+                    if(candidate===work)candidate.warm=r.warm;
+                }
+                if(done){
+                    ..raw.closeHandle(handle);handle=null;
+                    if(candidate!==work)work.cancel.close();
+                    work=null;
+                    if(candidate && !candidate.warm)discard();
+                }
+            }
+            if(candidate && ..time.stamp()>=candidate.expires)discard();
+            if(candidate)return candidate.target;
+        };
+        return {
+            poll=poll;
+            offer=function(target){
+                if(handle || candidate)return false;
+                var cancel,out=..thread.event(,true,false),..thread.channel(3);
+                if(!cancel.handle)return false;
+                handle=..thread.create(function(factory,cfg,key,id,cancel,out){
+                    import hongguo.app.requestGate;
+                    import hongguo.media.session;
+                    var gate=hongguo.app.requestGate;
+                    var stopped=lambda() cancel.waitOne(0) || gate.check(key);
+                    if(stopped())return;
+                    var ok,worker,code=call(factory,null,cfg);
+                    if(!ok || !worker)return;
+                    var prepared;
+                    if(!stopped()){
+                        ok,prepared,code=call(worker.run,worker,{action="play";id=id});
+                        if(ok){gate.note(key,code);gate.note(key,prepared[["errorCode"]]);}
+                    }
+                    if(type(worker.close)==="function")call(worker.close,worker);
+                    if(!ok || code || prepared[["errorCode"]] || prepared[["clipId"]]!==id || stopped())return;
+                    var spec=prepared.source;
+                    if(!spec[["url"]] || !type.isString(spec[["key"]]) || #spec.key!==16)return;
+                    var deadline=time.stamp()+18000;
+                    // If the user selects this clip now, reuse the validated lookup
+                    // without waiting for (or repeating) the background media reads.
+                    out.send({warm={prepared=prepared}});
+                    var ran,success=call(hongguo.media.session.warmHttp,null,spec,
+                        lambda() stopped() || time.stamp()>=deadline,
+                        function(plan,prefix){
+                            if(stopped() || time.stamp()>=deadline)return;
+                            out.send({warm={prepared=prepared;plan=plan;prefix=prefix}});
+                        });
+                    // A real media failure invalidates an earlier partial hit. A yield,
+                    // expiry or time budget just leaves the last successful prefix in place.
+                    if((!ran || !success) && !stopped() && time.stamp()<deadline)out.send({discard=true});
+                },factory,cfg,key,target.eid,cancel,out);
+                if(!handle){cancel.close();return false;}
+                candidate={target=target;cancel=cancel;output=out;expires=..time.stamp()+ttl};
+                work=candidate;
+                return true;
+            };
+            take=function(){
+                var warm=candidate[["warm"]];
+                discard();
+                if(warm){
+                    var expiry=warm.prepared.source.expiresAt;
+                    if(expiry===null || ..hongguo.lease.check(expiry,(..time.stamp()+5000)/1000))return warm;
+                }
+            };
+            yieldBandwidth=function(){if(work && work===candidate)work.cancel.set();};
+            discard=discard;
+            close=function(){
+                discard();
+                if(handle){..raw.closeHandle(handle);work.cancel.close();work=null;handle=null;}
+            };
+        };
+    };
+}

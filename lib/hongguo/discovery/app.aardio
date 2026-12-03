@@ -1,0 +1,130 @@
+/* App rank/recommendation cards. Independent from the public website client. */
+import hongguo.protocol.openReadClient;
+import hongguo.discovery.model;
+namespace hongguo.discovery.app {
+    var m=..hongguo.discovery.model;
+    var boundedText=function(v,max){
+        if(type(v)!="string" || #v>max)return false;
+        for(i=1;#v)if(v[i]<32 || v[i]==127)return false;
+        return true;
+    };
+    var normalizeOptions=function(kind,options){
+        if(options===null)options={};
+        if(type(options)!="table")return null,"INVALID_OPTIONS";
+        var o={kind=kind;offset=options.offset;sessionId=options.sessionId;filterIds=options.filterIds;
+            category=options.category;subRank=options.subRank;panel=options.panel};
+        if(o.offset===null)o.offset=0;
+        if(type(o.offset)!="number" || o.offset<0 || o.offset>100000 || o.offset!=..math.floor(o.offset))return null,"INVALID_OFFSET";
+        for(_,k in ["sessionId","filterIds"]){
+            if(o[k]===null)o[k]="";
+            if(!boundedText(o[k],12000))return null,"INVALID_CURSOR";
+        }
+        if(o.category===null)o.category="all";
+        if(o.subRank===null)o.subRank="ranklist_hot_play_sc";
+        if(o.panel===null)o.panel="";
+        for(_,k in ["category","subRank","panel"]){
+            if(!boundedText(o[k],2000))return null,"INVALID_SELECTOR";
+        }
+        if(options.kind!==null && options.kind!==kind)return null,"CURSOR_KIND_MISMATCH";
+        return o;
+    };
+    buildPairs=function(kind,options){
+        if(kind!="rank" && kind!="recommend")return null,"INVALID_ACTION";
+        var o,e=normalizeOptions(kind,options);if(!o)return null,e;
+        var pairs;
+        if(kind=="rank"){
+            var tab="26";if(o.offset>0)tab="18";
+            pairs=[["tab_type",tab],["client_req_type","2"],["client_template","2"],["background_selected_items",""],
+                ["category_id","0"],["limit","20"],["cell_sub_id","0"],["gender","2"],["cell_id","7470092475068071998"],
+                ["selected_items",o.category],["sub_selected_items",o.subRank],["panel_selected_items",o.panel],
+                ["unlimited_selector_change_type","0"]];
+        }
+        else pairs=[["bottom_tab_type","7"],["client_req_type","2"],["client_template","7"],["change_type","0"],
+            ["category_id","0"],["cell_sub_id","0"],["limit","0"],["need_personal_recommend","1"],
+            ["video_type_preferences_str","[]"],["cell_id","7294257141911650341"],["plan_id","7294257258253254693"],["tab_type","16"]];
+        ..table.append(pairs,[["offset",tostring(o.offset)],["session_id",o.sessionId],["filter_ids",o.filterIds]]);
+        return pairs,null,o;
+    };
+    var function selectors(s,depth){
+        if(depth>4)return [];
+        var out=[];
+        for(_,v in s[["outer_row"]][["items"]]){
+            if(type(v[["show_name"]])!="string" || !#v.show_name)continue;
+            var panels=[];
+            for(_,row in v[["panel_selector"]][["inner_rows"]]){
+                var options=[];
+                for(_,p in row[["items"]])if(type(p[["show_name"]])=="string")
+                    ..table.push(options,{id=m.text(p[["selector_item_id"]]);label=p.show_name;selected=m.flag(p[["is_selected"]])});
+                ..table.push(panels,{name=m.text(row[["row_name"]]);options=options});
+            }
+            ..table.push(out,{id=m.text(v[["selector_item_id"]]);label=v.show_name;selected=m.flag(v[["is_selected"]]);
+                description=m.text(v[["sub_title"]]);children=selectors(v[["sub_cell_selector"]],depth+1);panels=panels});
+        }
+        return out;
+    }
+    parsePage=function(root,kind,options){
+        if(kind!="rank" && kind!="recommend")return null,"INVALID_ACTION";
+        var o,e=normalizeOptions(kind,options);if(!o)return null,e;
+        var d=root[["data"]],cv=d[["cell_view"]];
+        if(type(cv)!="table" || !..table.isArray(cv[["cell_data"]]))return null,"INVALID_RESPONSE";
+        var items=[],seen={},filtered=0;
+        var add=function(node,parent){
+            var card=m.card(node,"app."++kind);
+            if(!card){filtered++;return;}
+            card.disablePlay=card.disablePlay || m.flag(parent[["disable_play"]]);
+            // Retain availability instead of promising that a discovery card is playable.
+            card.heatText=m.text(parent[["rec_text_item"]][["RecommendText"]],card.heatText);
+            if(!seen[card.id]){seen[card.id]=true;..table.push(items,card);}
+        };
+        var function walk(cells,depth){
+            if(depth>8)return;
+            for(_,cell in cells){
+                var videos=cell[["video_data"]];
+                if(type(videos)=="table" && !..table.isArray(videos))videos=[videos];
+                for(_,v in videos){
+                    if(type(v[["video_detail"]])=="table")add(v.video_detail,v);
+                    else add(v,v);
+                }
+                if(type(cell[["video_detail"]])=="table")add(cell.video_detail,cell);
+                if(..table.isArray(cell[["cell_data"]]))walk(cell.cell_data,depth+1);
+            }
+        }
+        walk(cv.cell_data,0);
+        var offset=m.count(d[["next_offset"]]),more=d[["has_more"]];
+        if(offset===null){offset=m.count(cv[["next_offset"]]);more=cv[["has_more"]];}
+        var serverHasMore=m.flag(more),hasMore=serverHasMore && offset!==null && offset>o.offset;
+        var next;
+        if(hasMore){
+            next=..table.clone(o);next.offset=offset;
+            next.sessionId=m.text(d[["session_id"]],o.sessionId);
+            // Caller may set filterIds explicitly; no growing hidden history in the library.
+        }
+        return {source="app."++kind;items=items;selectors=selectors(cv[["cell_selector"]],0);
+            serverHasMore=serverHasMore;hasMore=!!hasMore;nextOffset=offset;next=next;
+            filteredCount=filtered;selection={category=o.category;subRank=o.subRank;panel=o.panel}};
+    };
+    create=function(profile,options){
+        var client,e=..hongguo.protocol.openReadClient.create(profile,options);if(!client)return null,e;
+        var get=function(kind,options){
+            var pairs,err,o=buildPairs(kind,options);
+            if(!pairs)return null,err,{networkRequests=0};
+            var root,diag;root,err,diag=client.request("discovery",pairs);
+            if(!root)return null,err,diag;
+            var page;page,err=parsePage(root,kind,o);return page,err,diag;
+        };
+        return {
+            getRank=function(options){return get("rank",options);};
+            getRecommendations=function(options){return get("recommend",options);};
+            getStats=function(){return client.getStats();}
+        };
+    };
+}
+/*****intellisense()
+hongguo.discovery.app.create(profile,options) = 复用已有匿名身份；options 可注入 signer/transport/clock，构造不联网
+hongguo.discovery.app.create() = !hg_app_discovery.
+!hg_app_discovery.getRank(options) = options: category/subRank/panel/offset/sessionId/filterIds；默认全部热播榜
+!hg_app_discovery.getRecommendations(options) = App 默认推荐频道；options 可用上一页 next（本机保管）
+!hg_app_discovery.getStats() = 请求数、重试数、注册数
+hongguo.discovery.app.parsePage(root,kind,options) = 离线白名单投影，kind=rank 或 recommend
+hongguo.discovery.app.buildPairs(kind,options) = 构建列表参数，不联网
+end intellisense*****/

@@ -1,0 +1,125 @@
+/*
+ SPDX-License-Identifier: Apache-2.0
+ Port of openhongguo sign/playback.go, PR25 09a0160f6f728bac624ea737eb4fdff1102e0303.
+ Modified 2026-11-26: uint64 as uint32 pairs; native AES; injectable test entropy.
+ Host-only legacy playback signer. Retains Medusa. No network/retry/identity change.
+*/
+
+import hongguo.protocol.openSign.request;
+import crypt.aes;
+import inet.url;
+namespace hongguo.protocol.openSign.legacyPlayback {
+    var p=..hongguo.protocol.openSign.bits;
+    var add=function(a,b){var lo=a[1]+b[1];return [lo%4294967296,(a[2]+b[2]+..math.floor(lo/4294967296))%4294967296];};
+    var xor=lambda(a,b) [p.u32(a[1]^b[1]),p.u32(a[2]^b[2])];
+    var band=lambda(a,b) [p.u32(a[1]&b[1]),p.u32(a[2]&b[2])];
+    var ror=function(a,n){
+        n=n%64;if(!n)return [a[1],a[2]];if(n==32)return [a[2],a[1]];
+        if(n>32){a=[a[2],a[1]];n-=32;}
+        return [p.u32((a[1]>>>n)|(a[2]<<(32-n))),p.u32((a[2]>>>n)|(a[1]<<(32-n)))];
+    };
+    var read=lambda(s,off) [p.readLE(s,off),p.readLE(s,off+4)];
+    var write=lambda(a) p.le32(a[1])++p.le32(a[2]);
+    var pad=function(s){var n=16-#s%16;return s++..string.repeat(n,n);};
+    var vint=lambda(tag,n) p.varint(tag*8)++p.varint(n);
+    var bytes=lambda(tag,s) p.varint(tag*8+2)++p.varint(#s)++s;
+    var keys=[];
+    var sk=..string.unhex("fc78e0a9657a0c748ce51559903ccf03510e51d3cff232d71343e88a321c5304");
+    for(i=0;3) keys[i+1]=read(sk,i*8);
+    var z=[0x046d678b,0x3dc94c3a];
+    for(i=4;71){
+        var x=xor(ror(keys[i],3),keys[i-2]);x=xor(x,ror(x,1));
+        var bit=(i-4)%62,zb;
+        if(bit<32) zb=(z[1]>>>bit)&1;else zb=(z[2]>>>(bit-32))&1;
+        keys[i+1]=xor(xor([p.u32(~keys[i-3][1]),p.u32(~keys[i-3][2])],x),[zb^3,0]);
+    }
+    var simon=function(plain){
+        var out=[];
+        for(at=0;#plain-1;16){
+            var a,b=read(plain,at),read(plain,at+8);
+            for(_,rk in keys){a,b=b,xor(xor(xor(a,band(ror(b,63),ror(b,56))),ror(b,62)),rk);}
+            ..table.push(out,write(a),write(b));
+        }
+        return ..string.join(out);
+    };
+    // URL query decoding must use exact first value (same as Go url.Values.Get).
+    var queryFields=function(query){
+        var fields={};
+        for(_,part in (..string.splitLiteral(query,"&"))){
+            var at=..string.indexOf(part,"=");
+            if(at){
+                var key=..inet.url.decode(..string.slice(part,1,at-1));
+                if(fields[key]===null) fields[key]=..inet.url.decode(..string.slice(part,at+1));
+            }
+        }
+        return fields;
+    };
+    argus=function(query,bodyMD5,ts,nonce,aid,deviceID,installID){
+        if(type(query)!="string"||!type.isString(bodyMD5)||#bodyMD5!=16||!p.validU32(ts)||!p.validU32(nonce)
+            ||type(aid)!="string"||type(deviceID)!="string"||type(installID)!="string") return null,"INVALID_SIGN_INPUT";
+        var f=queryFields(query),queryBytes=query;
+        if(!#queryBytes) queryBytes=..string.repeat(16,0);
+        var counters=vint(1,1)++vint(2,1)++vint(3,1)++vint(7,0xc792eccc);
+        var device=bytes(1,"NX551J")++vint(2,8196)++vint(4,0x80e0d800);
+        var bean=vint(1,1077940818)++vint(2,2)++vint(3,nonce)++bytes(4,aid)++bytes(5,deviceID)
+            ++bytes(6,"1611921764")++bytes(7,f.version_name:"")++bytes(8,"v04.04.05-ov-android")
+            ++vint(9,134744640)++bytes(10,..string.repeat(8,0))++vint(11,0)++vint(12,p.u32(ts<<1))
+            ++bytes(13,..string.slice(p.sm3(bodyMD5),1,6))++bytes(14,..string.slice(p.sm3(queryBytes),1,6))
+            ++bytes(15,counters)++bytes(16,installID)++bytes(20,"none")++vint(21,738)++bytes(23,device)++vint(25,2);
+        var mask=..string.unhex("f2f7fcfff2f7fcff");
+        var frame=..raw.buffer(mask++simon(pad(bean))++..string.unhex("eafb2cfe8568519154"));
+        for(i=9;#frame) frame[i]=frame[i]^mask[(i-1)%8+1];
+        for(i=1;..math.floor(#frame/2)) frame[i],frame[#frame-i+1]=frame[#frame-i+1],frame[i];
+        var aes=..crypt.aes();
+        if(!aes.setPassword(..string.unhex("d31e3718288a1027baab59f146a09a9c"))
+            ||!aes.setInitVector(..string.unhex("ea180a0336ed352fcd24e4d50018ae54"))) return null,"CRYPTO_FAILED";
+        // AES helper adds PKCS#7; do not pad the final frame twice.
+        var encrypted=aes.encrypt(..raw.tostring(frame)++"ao");
+        if(!encrypted)return null,"CRYPTO_FAILED";
+        return ..crypt.encodeBin('\xf2\x81'++encrypted);
+    };
+    ladon=function(ts,nonce,aid){
+        if(!p.validU32(ts)||!p.validU32(nonce)||type(aid)!="string")return null,"INVALID_SIGN_INPUT";
+        var seed=p.le32(nonce),rk=[];
+        var hexKey=..string.lower(..crypt.md5(seed++aid));
+        var k=read(hexKey,0),pending=[read(hexKey,8),read(hexKey,16),read(hexKey,24)];
+        for(i=0;33){
+            ..table.push(rk,k);
+            var x=xor(add(ror(pending[1],8),k),[i,0]);
+            pending=[pending[2],pending[3],x];k=xor(x,ror(k,61));
+        }
+        var plain=pad(tostring(ts)++"-1611921764-"++aid),out=[seed];
+        for(at=0;#plain-1;16){
+            var a,b=read(plain,at),read(plain,at+8);
+            for(_,key in rk){b=xor(key,add(a,ror(b,8)));a=xor(b,ror(a,61));}
+            ..table.push(out,write(a),write(b));
+        }
+        return ..crypt.encodeBin(..string.join(out));
+    };
+    create=function(environment){
+        var base,err=..hongguo.protocol.openSign.request.create(environment);
+        if(!base)return null,err;
+        return {sign=function(pairs,nowMillis,deviceID,body,entropy){
+            if(entropy===null)entropy=..crypt.random(24);
+            if(!type.isString(entropy)||#entropy!=24)return null,"INVALID_ENTROPY";
+            var signed,e=base.sign(pairs,nowMillis,deviceID,body,..string.slice(entropy,1,16));
+            if(!signed)return null,e;
+            var f=queryFields(signed.query),aid=f.aid;
+            if(!#aid)aid="1967";
+            var bodyMD5=..string.repeat(16,0);
+            if(#body)bodyMD5=..string.unhex(..crypt.md5(body));
+            var ts=tonumber(signed.headers["x-khronos"]);
+            var a,l;
+            a,e=argus(signed.query,bodyMD5,ts,p.readLE(entropy,16),aid,f.device_id:"",f.iid:"");
+            if(!a)return null,e;
+            l,e=ladon(ts,p.readLE(entropy,20),aid);if(!l)return null,e;
+            signed.headers["x-argus"]=a;signed.headers["x-ladon"]=l;
+            return signed;
+        }};
+    };
+}
+/**intellisense()
+hongguo.protocol.openSign.legacyPlayback.create(.(environment) = PR25 legacy signer. Host-only; retains Medusa; sign(...,entropy) accepts exactly 24 test bytes or secure random default.\n
+hongguo.protocol.openSign.legacyPlayback.argus(.(query,bodyMD5,ts,nonce,aid,deviceID,installID) = Argus 551 golden-vector primitive, host-only.\n
+hongguo.protocol.openSign.legacyPlayback.ladon(.(ts,nonce,aid) = Ladon golden-vector primitive, host-only.\n
+end intellisense**/

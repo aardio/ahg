@@ -1,0 +1,151 @@
+/* Persistent local watch state facade. No network, GUI, media URL or account data. */
+import JSON;
+import fsys.atomicFile;
+import fsys.file;
+import hongguo.app.watchModel;
+namespace hongguo.app.watchStore {
+    create=function(options){
+        if(options===null)options={};
+        if(type(options)!="table")return null,"INVALID_OPTIONS";
+        var path=options.path;
+        if(path===null)path=..io.appData("aar-hongguo/watch-state.json");
+        if(type(path)!="string"||!#path)return null,"INVALID_PATH";
+        path=..fsys.path.canonicalize(path,false);
+        if(!path)return null,"INVALID_PATH";
+        var maxBytes=options.maxBytes;if(maxBytes===null)maxBytes=4*1024*1024;
+        if(type(maxBytes)!="number"||!(maxBytes>=1&&maxBytes<=64*1024*1024)||maxBytes%1!=0)return null,"INVALID_OPTIONS";
+        if(options.load!==null&&type(options.load)!="boolean")return null,"INVALID_OPTIONS";
+        // Skip-loading is only a new-file test/bootstrap option, never an
+        // implicit corruption reset or an overwrite of an existing file.
+        if(options.load===false && ..io.exists(path))return null,"WATCH_STATE_EXISTS";
+        var model,err=..hongguo.app.watchModel.create(options.modelOptions);
+        if(!model)return null,err;
+        if(!..io.createDir(..io.splitpath(path).dir)){model.close();return null,"WATCH_STATE_DIRECTORY_FAILED";}
+        // Handle-owned lock: atomic rename alone cannot prevent stale writers.
+        var lock=..fsys.file(path++".lock","w+D",0);
+        if(!lock){model.close();return null,"WATCH_STATE_LOCKED";}
+        var closed=false,busy=false,loaded=false,loadBlocked=false,lastError,pending;
+        var fail=function(code){lastError=code;return null,code;};
+        var saveCore=function(){
+            if(loadBlocked)return fail("WATCH_STATE_INVALID");
+            if(pending)return fail("WATCH_STATE_CLEANUP_REQUIRED");
+            var text=..JSON.stringify(model.snapshot());
+            if(#text>maxBytes)return fail("WATCH_STATE_TOO_LARGE");
+            var result=..fsys.atomicFile.write(path,text,{flush=true;replaceExisting=true});
+            pending=result.pending;
+            if(!result.committed)return fail("WATCH_STATE_WRITE_FAILED");
+            loaded=true;lastError=null;
+            if(!result.ok)lastError="WATCH_STATE_CLEANUP_REQUIRED";
+            // A committed rename is not undone by cleanup-only failure.
+            return {saved=true;bytes=#text;committed=true;cleanupPending=!!pending};
+        };
+        var loadCore=function(){
+            if(pending)return fail("WATCH_STATE_CLEANUP_REQUIRED");
+            var attr=::Kernel32.GetFileAttributesW(path);
+            if(attr==-1){
+                var systemCode=::Kernel32.GetLastError();
+                if(systemCode!=2&&systemCode!=3){loadBlocked=true;return fail("WATCH_STATE_READ_FAILED");}
+                model.restore({version=1;series=[];history=[]});
+                loaded=true;loadBlocked=false;lastError=null;
+                return {loaded=false;empty=true;version=1};
+            }
+            loadBlocked=true;
+            if(attr & 0x410)return fail("WATCH_STATE_READ_FAILED");
+            var file=..fsys.file(path,"r",1);
+            if(!file)return fail("WATCH_STATE_READ_FAILED");
+            var size=file.size();
+            if(size===null||size>maxBytes){file.close();return fail("WATCH_STATE_TOO_LARGE");}
+            var text=file.read(size);file.close();
+            if(text===null||#text!=size)return fail("WATCH_STATE_READ_FAILED");
+            var state=..JSON.tryParse(text);
+            if(type(state)!="table")return fail("WATCH_STATE_INVALID");
+            var restored=model.restore(state);
+            if(!restored)return fail("WATCH_STATE_INVALID");
+            loaded=true;loadBlocked=false;lastError=null;
+            return {loaded=true;empty=false;version=1;seriesCount=restored.seriesCount;historyCount=restored.historyCount};
+        };
+        var guarded=function(fn,...){
+            if(closed)return null,"STORE_CLOSED";
+            if(busy)return null,"BUSY";
+            busy=true;
+            var ran,result,code=call(fn,null,...);
+            busy=false;
+            if(!ran)return fail("WATCH_OPERATION_FAILED");
+            return result,code;
+        };
+        var mutate=function(method,...){
+            if(loadBlocked)return fail("WATCH_STATE_INVALID");
+            if(pending)return fail("WATCH_STATE_CLEANUP_REQUIRED");
+            var before=model.snapshot();
+            var ran,result,code=call(model[[method]],model,...);
+            if(!ran){model.restore(before);return fail("WATCH_OPERATION_FAILED");}
+            if(result===null||result===false)return result,code;
+            var saved,saveError=saveCore();
+            if(!saved){model.restore(before);return null,"WATCH_STATE_NOT_SAVED";}
+            return result;
+        };
+        var cleanupCore=function(){
+            if(pending){
+                var result=pending.close();
+                if(result.handleOpen)return fail("WATCH_STATE_CLEANUP_REQUIRED");
+                pending=null;
+            }
+            if(!loadBlocked)lastError=null;
+            return true;
+        };
+        var api={
+            registerSeries=function(s){return guarded(mutate,"registerSeries",s);};
+            record=function(sid,eid,pos,duration,ended){return guarded(mutate,"record",sid,eid,pos,duration,ended);};
+            markEnded=function(sid,eid,duration){return guarded(mutate,"markEnded",sid,eid,duration);};
+            forget=function(sid,eid){return guarded(mutate,"forget",sid,eid);};
+            clear=function(sid){return guarded(mutate,"clear",sid);};
+            reset=function(){return guarded(mutate,"restore",{version=1;series=[];history=[]});};
+            unregisterSeries=function(sid){return guarded(mutate,"unregisterSeries",sid);};
+            getDirectory=function(sid){return guarded(model.getDirectory,sid);};
+            getEntry=function(sid,eid){return guarded(model.getEntry,sid,eid);};
+            getResume=function(sid,eid){return guarded(model.getResume,sid,eid);};
+            getHistory=function(sid,limit){return guarded(model.getHistory,sid,limit);};
+            snapshot=function(){return guarded(model.snapshot);};
+            load=function(){return guarded(loadCore);};
+            save=function(){return guarded(saveCore);};
+            cleanup=function(){return guarded(cleanupCore);};
+            getState=function(){return guarded(function(){
+                var state=model.getState();state.loaded=loaded;state.persisted=true;
+                state.lastError=lastError;state.loadBlocked=loadBlocked;state.cleanupPending=!!pending;
+                return state;
+            });};
+            close=function(){
+                if(closed)return true;
+                if(busy)return null,"BUSY";
+                var ok,code=cleanupCore();if(!ok)return null,code;
+                closed=true;model.close();lock.close();return true;
+            };
+        };
+        if(options.load!==false){
+            var result,code=loadCore();
+            if(!result){api.close();return null,code;}
+        }
+        return api;
+    };
+}
+/*****intellisense()
+hongguo.app.watchStore.create(options) = 本机原子持久化观看状态；默认LocalAppData下hongguo/watch-state.json；单写者锁、不联网
+hongguo.app.watchStore.create() = !hg_watch_store.
+!hg_watch_store.registerSeries(series) = 注册安全目录并立即原子保存
+!hg_watch_store.getDirectory(seriesId) = 获取已注册目录快照；不代表当前平台播放授权
+!hg_watch_store.record(seriesId,episodeId,position,duration,ended) = 记录并保存；提交前失败回滚内存，完成标记仅用于自然EOF
+!hg_watch_store.markEnded(seriesId,episodeId,duration) = 标记自然结束并保存
+!hg_watch_store.getEntry(seriesId,episodeId) = 获取观看记录
+!hg_watch_store.getResume(seriesId,episodeId) = 获取续播决策，重新校验当前目录可播状态
+!hg_watch_store.getHistory(seriesId,limit) = 获取本机历史
+!hg_watch_store.forget(seriesId,episodeId) = 删除单集记录并保存
+!hg_watch_store.clear(seriesId) = 清理指定剧或全部记录并保存
+!hg_watch_store.reset() = 清除本分区的记录与已存剧集目录并原子保存
+!hg_watch_store.unregisterSeries(seriesId) = 删除整剧目录与历史并保存，显式释放容量
+!hg_watch_store.load() = 有界读取并原子恢复JSON；损坏后阻止写入，保留旧内存
+!hg_watch_store.save() = 原子保存，不返回私有文件路径
+!hg_watch_store.cleanup() = 显式清理失败写入残留的原生句柄，不重写数据
+!hg_watch_store.snapshot() = 获取安全version=1快照
+!hg_watch_store.getState() = 资源与持久化状态，不含路径或媒体秘密
+!hg_watch_store.close() = 释放内存和单写者锁；不隐式保存
+end intellisense*****/

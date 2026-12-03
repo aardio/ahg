@@ -1,0 +1,130 @@
+/*
+SPDX-License-Identifier: Apache-2.0
+Narrow port of openhongguo protocol/playback_v5.go, sdk/media.go (2026-11-26).
+Existing guest only. ONE V5 request; no retry, legacy route or fresh identity.
+fetchEpisode returns a HOST-ONLY response, never a web/UI projection.
+*/
+ 
+import hongguo.protocol.openCatalog;
+import hongguo.protocol.openSign.playback;
+import zlib;
+namespace hongguo.protocol.openPlayback {
+    var catalog=..hongguo.protocol.openCatalog;
+    var validId=lambda(s) type(s)=="string" && ..string.match(s,"^[1-9][0-9]{3,24}$");
+    var object=lambda(v) type(v)=="table"&&!..table.isArrayLike(v);
+    var flag=lambda(v) v===true||v===1||v==="1"||v==="true";
+    userAgent=function(device){
+        var ok,err=..hongguo.protocol.openRegistration.validateDevice(device);
+        if(!ok) return null,err;
+        return "com.phoenix.read/74332 (Linux; U; Android "++device.os_version++"; zh_CN; "
+            ++device.model++"; Build/"++device.build++"; Cronet/TTNetVersion:8d40f833 2026-03-03 QuicVersion:21ac1950 2025-11-18)";
+    };
+    devicePairs=function(profile){
+        var ok,err=catalog.validateGuest(profile);
+        if(!ok) return null,err;
+        var d=profile.device,kind="phone",pad="0";
+        if(d.pad){kind="pad";pad="1";}
+        return [["device_platform","android"],["os","android"],["ssmix","a"],["_rticket",""],
+            ["cdid",profile.cdid],["channel",d.channel],["aid","8662"],["app_name","novelread"],
+            ["version_code","74332"],["version_name","7.4.3.32"],["manifest_version_code","74332"],["update_version_code","74332"],
+            ["resolution",d.resolution],["dpi",tostring(d.dpi)],["device_type",d.model],["device_brand",d.brand],["language","zh"],
+            ["os_api",tostring(d.os_api)],["os_version",d.os_version],["ac","wifi"],["host_abi","arm64-v8a"],
+            ["dragon_device_type",kind],["pv_player","74332"],["compliance_status","0"],["need_personal_recommend","1"],
+            ["player_so_load","1"],["is_android_pad_screen",pad],["iid",profile.install_id_str],["device_id",profile.device_id_str]];
+    };
+    buildBody=function(episodeID){
+        if(!validId(episodeID)) return null,"INVALID_EPISODE_ID";
+        // Sorted Go JSON map keys; the compressed stream need not match Go's
+        // DEFLATE implementation. It must be generated ONCE and signed as sent.
+        var plain=`{"biz_param":{"detail_page_version":0,"device_level":1,"disable_digg_stat":false,"disable_video_relate_book":false,"need_all_video_definition":true,"need_mp4_align":false,"use_os_player":false,"use_server_dns":false,"video_platform":1024},"dr_scene":"player","mixed_video_id_map":{"1004":[`++..JSON.stringify(episodeID)++"]}}";
+        var gzip=..zlib.gzCompress(plain,6,"gzip");
+        if(!gzip) return null,"COMPRESSION_FAILED";
+        var bytes=..raw.buffer(gzip);
+        ..raw.convert({INT mtime=0},bytes,4);
+        bytes[10]=255;
+        return ..raw.tostring(bytes);
+    };
+    buildRequest=function(signer,profile,episodeID,nowMillis,entropy){
+        var pairs,err=devicePairs(profile);
+        if(!pairs) return null,err;
+        var body;
+        body,err=buildBody(episodeID);
+        if(!body) return null,err;
+        if(nowMillis===null) nowMillis=..time.stamp();
+        var signed;
+        signed,err=signer.sign(pairs,nowMillis,profile.device_id_str,body,entropy);
+        if(!signed) return null,err;
+        var random=..crypt.random(4);
+        if(!random) return null,"RANDOM_FAILED";
+        var h=signed.headers;
+        h["User-Agent"]=userAgent(profile.device);
+        h.Accept="application/json; charset=utf-8,application/x-protobuf";
+        h["x-xs-from-web"]="0";h["Content-Encoding"]="gzip";h["Accept-Encoding"]="identity";
+        h["x-ss-dp"]="8662";h.lc="101";
+        h["x-reading-request"]=tostring(nowMillis)++"-"++(..hongguo.protocol.openSign.bits.readLE(random,0)&0x7fffffff);
+        h.Cookie="passport_csrf_token=; passport_csrf_token_default=; store-region="++(profile.store_region:"")
+            ++"; store-region-src="++(profile.store_region_src:"")++"; install_id="++profile.install_id_str++"; ttreq="++profile.ttreq;
+        return {url="https://api5-normal-sinfonlinea.fqnovel.com/novel/player/multi_video_model/player/v1?"++signed.query;
+            method="POST";headers=h;body=body};
+    };
+    validateResponse=function(data,episodeID){
+        if(!validId(episodeID)||!object(data)||!object(data.data)) return null,"INVALID_RESPONSE";
+        // A denied response often has NO video_model. Inspect known envelope
+        // levels before requiring the model, otherwise need_login becomes CLIP_NOT_FOUND.
+        var checkRestriction=function(level){
+            if(type(level)!="table")return;
+            if(flag(level.disable_play)) return null,"PLAYBACK_DENIED";
+            if(flag(level.need_login)) return null,"AUTHENTICATION_REQUIRED";
+            if((tonumber(level[["pay_info"]][["pay_type"]]):0)!=0) return null,"PAYMENT_REQUIRED";
+            if((tonumber(level[["age_gate_info"]][["age_gate"]]):0)!=0) return null,"ACCESS_RESTRICTED";
+        };
+        var group=data.data;
+        if(group["1004"]!==null) group=group["1004"];
+        for(_,level in [data,data.data,group]){
+            var ok,code=checkRestriction(level);if(code)return null,code;
+        }
+        if(!object(group)) return null,"INVALID_RESPONSE";
+        var entry=group;
+        if(entry.video_model===null) entry=group[[episodeID]];
+        if(!object(entry)) return null,"CLIP_NOT_FOUND";
+        var ok,code=checkRestriction(entry);if(code)return null,code;
+        if(type(entry.video_model)!="string"&&!object(entry.video_model)) return null,"INVALID_RESPONSE";
+        return data;
+    };
+    create=function(profile,options){
+        var ok,err=catalog.validateGuest(profile);
+        if(!ok) return null,err;
+        profile=..table.clone(profile);
+        if(options===null) options={};
+        var signer=options.signer;
+        if(!signer){signer,err=..hongguo.protocol.openSign.playback.create();if(!signer) return null,err;}
+        var transport=options.transport:catalog.sendRequest,clock=options.clock:..time.stamp;
+        var requests=0;
+        return {
+            fetchEpisode=function(episodeID){
+                var req,e=buildRequest(signer,profile,episodeID,clock());
+                if(!req) return null,e,{networkRequests=0};
+                requests++;
+                var response;
+                response,e=transport(req);
+                if(!response) return null,e:"NETWORK_ERROR",{networkRequests=1};
+                var info={networkRequests=1;httpStatus=response.status;responseBytes=#response.body;
+                    contentLength=response.contentLength;contentType=response.contentType;
+                    contentEncoding=response.contentEncoding;readComplete=response.readComplete};
+                var data,code;
+                data,e,code=catalog.decodeResponse(response.status,response.body);
+                info.serviceCode=code;
+                if(!data) return null,e,info;
+                data,e=validateResponse(data,episodeID);
+                return data,e,info;
+            };
+            getStats=function(){return {requests=requests;automaticRetries=0;registrationRequests=0;legacyRequests=0};}
+        };
+    };
+}
+/**intellisense()
+hongguo.protocol.openPlayback.create(.(profile,options) = Native V5 playback client using existing guest. fetchEpisode(id) returns HOST-ONLY decoded envelope, error, public diagnostics. No retries or legacy fallback.\n
+hongguo.protocol.openPlayback.buildRequest(.(signer,profile,episodeID,nowMillis,entropy) = Host-only request. Query identity preserved; V5 version/UA explicit; one gzip body signed and sent.\n
+hongguo.protocol.openPlayback.buildBody(.(episodeID) = One gzip-compressed V5 JSON body, no network.\n
+hongguo.protocol.openPlayback.userAgent(.(device) = V5 playback version with the registered device, never a replacement identity.\n
+end intellisense**/

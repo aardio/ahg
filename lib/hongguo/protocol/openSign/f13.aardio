@@ -1,0 +1,97 @@
+/*
+ SPDX-License-Identifier: Apache-2.0
+ Port of openhongguo sign/{f13,f13_v5}.go. Modified 2026-11-26.
+*/
+
+import hongguo.protocol.openSign.bits;
+import hongguo.protocol.openSign.v5Tables;
+namespace hongguo.protocol.openSign.f13 {
+    var p=..hongguo.protocol.openSign.bits;
+    var t=..hongguo.protocol.openSign.v5Tables;
+    variant = lambda(q,b,ts) p.getIV(p.getIV(p.getIV(0x20230928,q),b),p.le32(ts)) & 15;
+    tail = function(head){
+        var h=0x20220420;
+        for(i=1;8){
+            if((i-1)&1) h=p.u32(~((h<<11|head[i])^(h>>>5)^h));
+            else h=p.u32((h<<7)^head[i]^(h>>>3)^h);
+        }
+        var out=..raw.buffer(p.le32(h));
+        out[1]=out[1]&0xdb; out[4]=out[4]^1;
+        return ..raw.tostring(out);
+    };
+    var headMD5 = function(q,b,ts){
+        var input=q++b++p.le32(ts);
+        var pad=..raw.buffer(8);
+        var n=(ts-1)&7;
+        for(i=1;8) pad[i]=((t.f13V5Pad[i]>>>n)|(t.f13V5Pad[i]<<(8-n)))&255;
+        var w=lambda(off) p.readLE(input,off);
+        var m=[w(36),w(32),p.readLE(pad,0),w(24),w(40),w(28),p.readLE(pad,4),w(44),w(0),w(4),w(8),0x1a0,w(48),w(16),w(20),w(12)];
+        var iv=[];
+        for(i=1;4) iv[i]=p.ror(t.f13V5IV[i],ts+2);
+        var a,bb,c,d=iv[1],iv[2],iv[3],iv[4];
+        for(i=0;63){
+            var group=..math.floor(i/16);
+            var f;
+            if(group==0) f=d^(bb&(c^d));
+            elseif(group==1) f=c^(d&(bb^c));
+            elseif(group==2) f=bb^c^d;
+            else f=c^(bb|~d);
+            var k=p.ror(t.f13V5K[i+1],ts+3+group);
+            var x=p.u32(a+f+m[t.f13V5Order[i+1]+1]+k);
+            a,bb,c,d=d,p.u32(bb+p.rol(x,t.f13V5Shift[i+1])),bb,c;
+        }
+        var state=[a,bb,c,d],out=[];
+        for(i=1;4) ..table.push(out,p.le32(p.u32(iv[i]+state[i])^p.ror(t.f13V5Final[i],ts+8)));
+        return ..string.join(out);
+    };
+    var headSHA = function(q,b,ts){
+        var seed=0x9d4a97c2;
+        var count=p.u32(seed+ts);
+        var tt=[],initial=[],pad=..raw.buffer('\xfa\x45\x61\xd7');
+        for(i=1;64) tt[i]=p.ror(t.branch0TT[i],count+1);
+        for(i=1;4) pad[i]=((pad[i]|(pad[i]<<8))>>>((count+2)&7))&255;
+        var data=q++b++p.le32(ts)++..raw.tostring(pad)++'\0\0\0\0\0\0\x01\xa0';
+        var w=[];
+        for(i=0;15) w[i+1]=p.readBE(data,i*4);
+        for(i=0;111){
+            var x,y=w[i+2],w[i+15];
+            var r1=p.rol(x,14)^p.rol(x,25)^(x>>>3);
+            var r2=p.rol(y,13)^p.rol(y,15)^(y>>>10);
+            w[i+17]=p.u32(w[i+1]+w[i+10]+r1+r2);
+        }
+        for(i=1;8) initial[i]=p.ror(t.branch0Init[i],count);
+        var s=..table.slice(initial);
+        // Specialization of mixRounds([96,1,3,4,0,6,5,2,0,7,7]).
+        for(i=0;95){
+            var base=p.u32(seed+i);
+            var n1=((s[5]^s[1])&s[2])^s[5];
+            var n2=p.rol(s[2],26)^p.rol(s[2],21)^p.rol(s[2],7);
+            var n4=p.u32(w[(base&127)+1]+n1+n2+tt[(base&63)+1]+s[7]);
+            var n5=p.rol(s[4],30)^p.rol(s[4],19)^p.rol(s[4],10);
+            var n6=(s[4]&s[6])|((s[4]|s[6])&s[3]);
+            s=[p.u32(s[8]+n4),s[1],s[2],s[3],s[4],s[5],s[6],p.u32(n5+n6+n4)];
+        }
+        var out=[];
+        for(i=1;8) ..table.push(out,p.be32(p.u32(s[i]+initial[i])));
+        var result=..string.join(out);
+        return p.xorBytes(..string.slice(result,1,16),..string.slice(result,17,32));
+    };
+    // Internal hook for upstream branch vectors (those labels are NOT selected
+    // by variant(); the SDK fixture directly invokes each branch).
+    headForVariant = function(q,b,ts,v){
+        if(!type.isString(q)||#q!=32||!type.isString(b)||#b!=16||!p.validU32(ts)) return null,"INVALID_SIGN_INPUT";
+        if(v==5) return headMD5(q,b,ts);
+        if(v==12) return headSHA(q,b,ts);
+        return null,"UNSUPPORTED_F13_VARIANT";
+    };
+    digest = function(q,b,ts){
+        if(!type.isString(q)||#q!=32||!type.isString(b)||#b!=16||!p.validU32(ts)) return null,"INVALID_SIGN_INPUT";
+        var v=variant(q,b,ts);
+        var head,err=headForVariant(q,b,ts,v);
+        if(!head) return null,err,v;
+        return head++tail(head),null,v;
+    };
+}
+/**intellisense()
+hongguo.protocol.openSign.f13.digest(.(querySM3,bodyMD5,timestamp) = Internal V5 field-13 digest. Supports upstream variants 5 and 12 only; returns null,error,variant otherwise.\n
+end intellisense**/
