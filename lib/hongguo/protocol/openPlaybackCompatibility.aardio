@@ -1,0 +1,118 @@
+/*
+Codec-only negotiation at the primary model's own advertised fplay API.
+A successful, unrestricted primary response is required. Identity/auth query
+material is preserved verbatim; only codec_type and forced rendition IDs change.
+ONE GET, no retry, fresh identity, web-source switch, or decoder whitelist change.
+*/
+import hongguo.protocol.openPlayback;
+import inet.url;
+namespace hongguo.protocol.openPlaybackCompatibility {
+    var catalog=..hongguo.protocol.openCatalog;
+    var object=lambda(v) type(v)=="table" && !..table.isArrayLike(v);
+    var parseObject=function(v){
+        if(type(v)=="string" && #v<=2*1024*1024)v=..JSON.strict.tryParse(v,{largeIntegers="string";maxBytes=2*1024*1024});
+        return object(v) ? v : null;
+    };
+    var flag=lambda(v) v===true || v===1 || v==="1" || v==="true";
+    var restriction=function(v){
+        if(type(v)!="table")return;
+        if(flag(v.disable_play))return "PLAYBACK_DENIED";
+        if(flag(v.need_login))return "AUTHENTICATION_REQUIRED";
+        if((tonumber(v[["pay_info"]][["pay_type"]]):0)!=0)return "PAYMENT_REQUIRED";
+        if((tonumber(v[["age_gate_info"]][["age_gate"]]):0)!=0)return "ACCESS_RESTRICTED";
+    };
+    var entryOf=function(raw,id){
+        var group=raw.data;
+        if(group["1004"]!==null)group=group["1004"];
+        if(group.video_model!==null)return group;
+        return group[[id]];
+    };
+    var originalModel=function(raw,id){
+        var valid,e=..hongguo.protocol.openPlayback.validateResponse(raw,id);
+        if(!valid)return null,e;
+        var entry=entryOf(raw,id),video=parseObject(entry.video_model);
+        if(!video || type(video.video_id)!="string" || !..string.match(video.video_id,"^[A-Za-z0-9_-]{1,64}$"))return null,"INVALID_RESPONSE";
+        if(video.status!==10 && video.status!=="10")return null,"PROVIDER_UNAVAILABLE";
+        var code=restriction(video);if(code)return null,code;
+        for(_,item in video.video_list){code=restriction(item);if(code)return null,code;}
+        return video;
+    };
+    buildRequest=function(profile,id,raw){
+        var valid,e=catalog.validateGuest(profile);if(!valid)return null,e;
+        var video;video,e=originalModel(raw,id);if(!video)return null,e;
+        var url=video[["fallback_api"]][["fallback_api"]];
+        if(type(url)!="string" || !#url)return null,"UNSUPPORTED_CODEC";
+        if(#url>65536 || ..string.find(url,"[\r\n\t ]") || ..string.indexOf(url,'\0') || ..string.indexOf(url,"#"))return null,"INVALID_RESPONSE";
+        var info=..inet.url.split(url);
+        if(info[["scheme"]]!=="https" || info.host!=="vas-lf-x.snssdk.com" || info.port!==443
+            || info.user!==null || info.password!==null)return null,"INVALID_RESPONSE";
+        var vid=..string.match(info.path,"^/video/fplay/1/[a-f0-9]{32}/([A-Za-z0-9_-]{1,64})$");
+        if(vid!==video.video_id)return null,"INVALID_RESPONSE";
+        var mark=..string.indexOf(url,"?");if(!mark)return null,"INVALID_RESPONSE";
+        var pieces=..string.splitLiteral(..string.slice(url,mark+1),"&"),kept=[];
+        var codecCount,forcedCount,deviceCount=0,0,0;
+        for(_,piece in pieces){
+            var equal=..string.indexOf(piece,"=");if(!equal || equal===1)return null,"INVALID_RESPONSE";
+            var key,value=..string.slice(piece,1,equal-1),..string.slice(piece,equal+1);
+            if(key==="codec_type"){
+                codecCount++;
+                if(!..string.match(value,"^\d+$"))return null,"INVALID_RESPONSE";
+                ..table.push(kept,"codec_type=0");
+            }
+            elseif(key==="force_fids")forcedCount++;
+            else {
+                if(key==="device_id"){
+                    deviceCount++;
+                    if(value!==profile.device_id_str)return null,"DEVICE_IDENTITY_MISMATCH";
+                }
+                ..table.push(kept,piece);
+            }
+        }
+        if(codecCount!==1 || forcedCount>1 || deviceCount!==1)return null,"INVALID_RESPONSE";
+        return {url=..string.slice(url,1,mark)++..string.join(kept,"&");method="GET";headers={
+            ["User-Agent"]=..hongguo.protocol.openPlayback.userAgent(profile.device);
+            ["Accept-Encoding"]="identity";Accept="application/json"}};
+    };
+    normalizeResponse=function(original,id,response){
+        var primary,e=originalModel(original,id);if(!primary)return null,e;
+        if(type(response)!="table")return null,"NETWORK_ERROR";
+        var wire;wire,e=catalog.decodeResponse(response.status,response.body);if(!wire)return null,e;
+        var inner=parseObject(wire.video_info);if(!inner)return null,"INVALID_RESPONSE";
+        // Reuse the existing service-code policy for the nested VOD envelope.
+        inner,e=catalog.decodeResponse(200,..JSON.stringify(inner));if(!inner)return null,e;
+        var video=parseObject(inner.data);
+        if(!video || video.video_id!==primary.video_id)return null,"CLIP_NOT_FOUND";
+        for(_,level in [wire,inner,video]){
+            var code=restriction(level);if(code)return null,code;
+        }
+        if(video.status!==10 && video.status!=="10")return null,"PROVIDER_UNAVAILABLE";
+        var result=..table.clone(original);
+        // Retain ALL primary entry/group restrictions and expiry fences.
+        // Replace only the authorized same-video model, not the episode envelope.
+        entryOf(result,id).video_model=video;
+        return ..hongguo.protocol.openPlayback.validateResponse(result,id);
+    };
+    create=function(profile,options){
+        var ok,e=catalog.validateGuest(profile);if(!ok)return null,e;
+        profile=..table.clone(profile);if(options===null)options={};
+        var send=options.transport:catalog.sendRequest,requests=0;
+        return {
+            fetchEpisode=function(id,primary){
+                var request,err=buildRequest(profile,id,primary);
+                if(!request)return null,err,{networkRequests=0};
+                requests++;
+                var response;response,err=send(request);
+                var info={networkRequests=1;httpStatus=response[["status"]];responseBytes=#response[["body"]]};
+                if(!response)return null,err:"NETWORK_ERROR",info;
+                var result;result,err=normalizeResponse(primary,id,response);
+                return result,err,info;
+            };
+            getStats=function(){return {requests=requests;automaticRetries=0;registrationRequests=0};}
+        };
+    };
+}
+/*****intellisense()
+hongguo.protocol.openPlaybackCompatibility.create(.(profile,options) = Same-identity, single-request codec negotiation for an already successful primary model. Host-only fetchEpisode(id,primary), getStats().\n
+hongguo.protocol.openPlaybackCompatibility.buildRequest(.(profile,id,primary) = Validates the advertised HTTPS fplay host/path/video/device and preserves every non-codec query byte. No network.\n
+hongguo.protocol.openPlaybackCompatibility.normalizeResponse(.(primary,id,response) = Checks nested service codes and same video ID; preserves primary restrictions and expiry. No URL/key projection.\n
+end intellisense*****/

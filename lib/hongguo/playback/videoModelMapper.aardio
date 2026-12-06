@@ -7,6 +7,7 @@ Field contract reference: research/openhongguo-main/internal/protocol/parse.go
 import JSON;
 import crypt;
 import hongguo.lease;
+import hongguo.protocol.openPlaybackUrl;
 
 namespace hongguo.playback.videoModelMapper {
     var object = function(value){
@@ -64,15 +65,10 @@ namespace hongguo.playback.videoModelMapper {
         if(!ok) return null,err;
         return expiry;
     };
-    var mediaUrl = function(value){
-        if(!text(value) || #value > 65536) return null,"INVALID_SOURCE";
-        if(..string.left(value,8) === "https://") return value;
-        // Only plain HTTPS and ordinary Base64(HTTPS) are implemented.
-        // Encrypted/seeded URLs are not guessed or silently rewritten.
-        if(#value%4 != 0 || !..string.match(value,"^[A-Za-z0-9+/]+={0,2}$")) return null,"INVALID_SOURCE";
-        var decoded = ..crypt.decodeBin(value,,1/*_CRYPT_STRING_BASE64*/);
-        if(type(decoded) != "string" || ..string.left(decoded,8) !== "https://") return null,"INVALID_SOURCE";
-        return decoded;
+    var mediaUrl = function(value,seed){
+        // Decode only the selected rendition with its model-declared seed.
+        // Unknown envelopes and HTTP downgrades remain INVALID_SOURCE.
+        return ..hongguo.protocol.openPlaybackUrl.decode(value,seed);
     };
 
     create = function(options){
@@ -172,7 +168,7 @@ namespace hongguo.playback.videoModelMapper {
                     if(flag(item.disable_play)) return null,"PLAYBACK_DENIED";
                     var expiresAt,expiryErr = expiryOf(video,entry,data);
                     if(expiresAt === null) return null,expiryErr;
-                    var url,urlErr = mediaUrl(item.main_url);
+                    var url,urlErr = mediaUrl(item.main_url,video.key_seed);
                     if(!url) return null,urlErr;
                     var size = integer(field(item,"size"));
                     if(!size) return null,"INVALID_SOURCE";

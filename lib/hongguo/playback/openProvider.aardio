@@ -1,9 +1,11 @@
 
 // Native playback transport -> existing authorizedProvider/Resolver/mapper.
 // No new provider framework, no direct mpv URL/key handoff, no network retries.
+// Native prepare may negotiate ONE compatible model after UNSUPPORTED_CODEC.
 
 import hongguo.protocol.openPlayback;
 import hongguo.protocol.openSpade;
+import hongguo.protocol.openPlaybackCompatibility;
 import hongguo.playback.authorizedProvider;
 import hongguo.playback.videoModelMapper;
 namespace hongguo.playback.openProvider {
@@ -30,13 +32,40 @@ namespace hongguo.playback.openProvider {
         if(type(client)!="table"||type(client.fetchEpisode)!="function")return null,"INVALID_PROVIDER";
         var mapper=..hongguo.playback.videoModelMapper.create({title=options.title;
             getContentKey=..hongguo.protocol.openSpade.contentKey;sourceOptions=options.sourceOptions});
-        return ..hongguo.playback.authorizedProvider.create({profile=profile;mapResponse=mapper;fetch=function(request){
+        var primary,replay;
+        var provider,e=..hongguo.playback.authorizedProvider.create({profile=profile;mapResponse=mapper;fetch=function(request){
             if(request.userAgent!==ua || request.headers["User-Agent"]!==ua)return null,"INVALID_PROFILE";
             for(k,v in fields)if(request.fields[k]!==v)return null,"INVALID_PROFILE";
-            return client.fetchEpisode(request.clipId);
+            if(replay!==null){var result=replay;replay=null;return result;}
+            var result,code=client.fetchEpisode(request.clipId);
+            primary=result;
+            return result,code;
         }});
+        if(!provider)return null,e;
+        if(options.codecCompatibility===false)return provider;
+        var compatible=options.compatibilityClient;
+        if(compatible===null){
+            compatible,e=..hongguo.protocol.openPlaybackCompatibility.create(guest,options.compatibilityOptions);
+            if(!compatible)return null,e;
+        }
+        if(type(compatible)!="table" || type(compatible.fetchEpisode)!="function")return null,"INVALID_PROVIDER";
+        var prepare=provider.prepare;
+        // Compatibility is limited to native prepare; explicit rendition choice
+        // and the legacy eager open() contract remain unchanged.
+        provider.prepare=function(id,streamId){
+            primary,replay=null,null;
+            var prepared,code=prepare(id,streamId);
+            var original=primary;primary=null;
+            if(prepared || streamId!==null || code!=="UNSUPPORTED_CODEC" || !original)return prepared,code;
+            replay,code=compatible.fetchEpisode(id,original);
+            if(!replay)return null,code;
+            prepared,code=prepare(id);
+            replay,primary=null,null;
+            return prepared,code;
+        };
+        return provider;
     };
 }
 /**intellisense()
-hongguo.playback.openProvider.create(.(guest,options) = Concrete native playback provider. Host-only prepare(id,streamId) -> prepared.source. Pass to session.prepareClip; never export prepare to WebView.\n
+hongguo.playback.openProvider.create(.(guest,options) = Concrete native playback provider. Host-only prepare(id,streamId) -> prepared.source. Automatic choice may request one same-video compatible model after UNSUPPORTED_CODEC; explicit streamId does not. options.codecCompatibility=false disables this. Pass to session.prepareClip; never export prepare to WebView.\n
 end intellisense**/
