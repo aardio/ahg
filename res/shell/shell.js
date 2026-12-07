@@ -84,13 +84,17 @@
   messages.INVALID_REQUEST='平台未接受客户端发出的请求。';
   messages.BROWSER_OPEN_FAILED='无法启动系统默认浏览器。';
   const retryStartup=()=>action('retryStartup');
-  function notice(msg,login=false){const n=$('#notice'),key=msg+'|'+login;if(n.dataset.message!==key){n.dataset.message=key;n.replaceChildren(document.createTextNode(msg));if(login)n.append(btn('扫码登录','link-btn',()=>action('showAccount')));}n.hidden=!msg;}
+  function notice(msg,login=false,recovery=null){const n=$('#notice'),key=msg+'|'+login+'|'+(recovery?.jobId??'')+'|'+!!recovery?.canRetry+'|'+(recovery?.retryIn??'');if(n.dataset.message!==key){n.dataset.message=key;n.replaceChildren(document.createTextNode(msg));
+    if(recovery?.canRetry){const retry=btn('重试'+(recovery.nextSeason?'下一季':`第 ${recovery.episodeNumber} 集`),'link-btn',()=>{retry.disabled=true;action('retryPlayback',recovery.jobId).then(ok=>{if(!ok)retry.disabled=false;});});retry.dataset.playbackRetry='true';n.append(retry);
+      if(recovery.retryIn!=null)n.append(btn('停止自动重试','link-btn',()=>action('cancelPlaybackRetry',recovery.jobId)));}
+    if(login)n.append(btn('扫码登录','link-btn',()=>action('showAccount')));}n.hidden=!msg;}
   function notices(){
     const f=nav.playback?.failure;
     if(f){const at={directory:'分集目录加载失败',source:'获取播放源失败',media:'准备媒体失败',player:'播放器未能加载',client:'客户端处理失败'}[f.stage]||'播放失败';
       const target=(f.nextSeason?'下一季':'')+(f.episodeNumber?`第 ${f.episodeNumber} 集`:'本次');
       const hint=f.suggestLogin?(nav.halted?'当前请求已停止。可尝试扫码登录，再重启客户端手动选集；登录不保证解除平台限制。':'当前未登录，可尝试扫码登录后手动重试；登录不保证解除平台限制。'):'';
-      notice(target+at+'。'+explain(f.code)+hint,!!f.suggestLogin);return;}
+      const retry=f.retryIn!=null?`${f.retryIn} 秒后自动重试 ${f.retryCount+1}/${f.retryLimit}。`:f.canRetry?'可点击按钮直接重试，无需返回历史记录。':'';
+      notice(target+at+'。'+explain(f.code)+retry+(f.retryIn==null?hint:''),!!f.suggestLogin&&f.retryIn==null,f);return;}
     notice(localMessage||(nav.halted?'App 选集与播放暂不可用。'+explain(nav.errorCode):''));
   }
   async function call(name,...args){try{const r=await window[name](...args);if(!r || r.errorCode){localMessage=explain(r?.errorCode);notices();return false;}return true;}catch{localMessage='无法连接本地客户端。';notices();return false;}}

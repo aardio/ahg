@@ -1,6 +1,8 @@
 /* Native shell states. The two design stylesheets are unchanged from the approved prototype. */
 #notice:not([hidden]),#player-state:not([hidden]){padding-block:8px;color:var(--secondary);font-size:13px;border-bottom:1px solid var(--edge)}
 #player-state button{margin-left:1em;color:var(--fruit)}
+#notice .link-btn{display:inline-block;margin-left:10px;min-height:32px;padding:4px 6px;color:var(--fruit);white-space:nowrap}
+#notice .link-btn:disabled{opacity:.55;cursor:wait}
 .rank-card,.rec-card,.poster-card,.rank-row,.result{text-align:left}.rank-row{width:100%}
 .rank-tools{flex-wrap:wrap;justify-content:flex-end}.shelf-note{padding:16px 0;color:var(--muted);font-size:14px}.rank-track>.shelf-note{grid-column:1/-1;white-space:nowrap}.episodes button:disabled,.segment button:disabled,#loadHome:disabled,.primary:disabled{opacity:.55}
 .login{position:relative}.login[data-auth="verified"] .icon,.login[data-auth="saved"] .icon{color:var(--fruit)}.login[data-auth="verified"]::after,.login[data-auth="saved"]::after{content:"";position:absolute;top:-1px;left:14px;width:7px;height:7px;border-radius:50%;border:1px solid var(--bar);background:var(--fruit)}.login[data-auth="saved"]::after{background:var(--bar);border-color:var(--fruit)}

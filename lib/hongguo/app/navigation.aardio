@@ -11,6 +11,8 @@ import hongguo.app.catalogModel;
 import hongguo.app.visibleLists;
 import hongguo.app.jobLane;
 import hongguo.app.episodePrefetch;
+import hongguo.app.playbackRetry;
+import hongguo.playback.retryPrompt;
 namespace hongguo.app.navigation {
     var safeError=..hongguo.app.policy.safeError,restricted=..hongguo.app.policy.restricted;
     var catalogModel=..hongguo.app.catalogModel;
@@ -42,7 +44,10 @@ namespace hongguo.app.navigation {
         var seasonAdvance,seasonLookup,seasonLookupError;
         var seasonHint,hintAfter;
         var listUi,listSeries,listGeneration,listStatusKey;
-        var playerOperation,projectedUi,projectedKey,playFailure;
+        var playerOperation,projectedUi,projectedKey,playFailure,lastPlaybackJob;
+        var retryState,retryPrompt,retryPlay,cancelRetry,retryCurrent;
+        var recovery=..hongguo.app.playbackRetry;
+        var clearRetry=function(){retryState=null;playFailure=null;};
         var finishSeason=function(state,lookupError){
             var lookup=seasonLookup;
             seasonLookup,seasonAdvance,continuation,seasonLookupError=null,null,state,lookupError;
@@ -61,7 +66,8 @@ namespace hongguo.app.navigation {
         var closed=false;
         var serial,playEpoch=0,0;
         var retirePlayback=function(){
-            playEpoch++;playerError=null;playFailure=null;mediaEnded=false;loadedPath=null;
+            playEpoch++;playerError=null;clearRetry();lastPlaybackJob=null;mediaEnded=false;loadedPath=null;
+            if(retryPrompt){retryPrompt.close();retryPrompt=null;}
             if(cache)cache.discard();
             clearContinuation();
         };
@@ -140,15 +146,46 @@ namespace hongguo.app.navigation {
             if(closed || !f || f.generation!==controller.getPlaybackState().generation)return;
             var suggest=(f.stage==="source" || f.stage==="media") && ..hongguo.app.policy.suggestLogin(f.code)
                 && options.isAnonymous && options.isAnonymous();
+            var r=retryState,canRetry=r && retryCurrent(r) && recovery.allowed(f.code);
+            var retryIn;
+            if(canRetry && r.due!==null)retryIn=..math.max(0,..math.ceil((r.due-..time.tick())/1000));
             return {jobId=f.jobId;code=f.code;stage=f.stage;automatic=f.automatic;nextSeason=f.nextSeason;
-                episodeNumber=f.episodeNumber;suggestLogin=!!suggest};
+                episodeNumber=f.episodeNumber;suggestLogin=!!suggest;canRetry=!!canRetry;
+                retryIn=retryIn;retryCount=r ? r.count : 0;retryLimit=recovery.maxAttempts};
         };
         var reportPlayFailure=function(job,code,stage){
             if(!code || job.playEpoch!==playEpoch || (job.season && job.season!==seasonAdvance))return;
+            var r;
+            if(code!=="SUPERSEDED" && job.origin && recovery.allowed(code)){
+                var saved=..table.assign({},job);
+                saved.jobId,saved.cacheOwner,saved.cacheLease=null,null,null;
+                if(job.season){saved.season=..table.assign({},job.season);saved.season.lookupJob=null;}
+                r={job=saved;origin=job.origin;count=job.retryCount : 0};
+                if(job.automatic && recovery.transient(code,stage) && retryCurrent(r)){
+                    var delay=recovery.delay(r.count);
+                    if(delay!==null)r.due=..time.tick()+delay;
+                }
+            }
+            retryState=r;
             if(job.season)finishSeason(code!=="SUPERSEDED" ? "failed" : null);
             elseif(job.automatic && code!=="SUPERSEDED")continuation="failed";
             if(code!=="SUPERSEDED")playFailure={jobId=job.jobId;episodeNumber=job.episodeNumber;stage=stage;
                 automatic=job.automatic;nextSeason=!!job.season;generation=controller.getPlaybackState().generation;code=code};
+        };
+        var reportRuntimeFailure=function(){
+            // Async mpv errors are not proof of a network failure. Offer one
+            // explicit reopen, never loop a decode error automatically.
+            if(busy || !playerError || playFailure || !lastPlaybackJob)return;
+            var p=controller.getPlaybackState(),job=..table.assign({},lastPlaybackJob);
+            if(!p.active || p.clipId!==job.id || cacheOwner()!==job.ownerId)return;
+            job.origin={epoch=playEpoch;generation=p.generation;clipId=p.clipId;ownerId=job.ownerId};
+            job.playEpoch=playEpoch;job.automatic=false;
+            var w=watchInput;
+            if(w && type(w.position)==="number" && options.watch.valid(w.lease)){
+                job.resume={lease=w.lease;eid=job.id;start=..math.max(0,w.position-3)};
+            }
+            serial++;job.jobId=serial;
+            reportPlayFailure(job,playerError,playerError==="LINK_EXPIRED" ? "media" : "player");
         };
         var allowSetup=options[["workerOptions"]][["profileSetup"]][["initialize"]]===true;
 
@@ -167,7 +204,7 @@ namespace hongguo.app.navigation {
             var paused=native.getProperty("pause","bool"),kind="progress";
             if(mediaEnded && eofArmed && native.getProperty("eof-reached","bool"))kind="eof";
             elseif(force || (paused && !w.paused))kind="pause";
-            w.paused=paused;options.watch.sample(w.lease,pos,duration,kind);
+            w.paused=paused;w.position=pos;options.watch.sample(w.lease,pos,duration,kind);
         };
         stopWatch=function(){
             // Close checkpoints the last verified (350 ms) sample. Do not ask a
@@ -201,6 +238,7 @@ namespace hongguo.app.navigation {
             elseif(restricted(message.errorCode)){lastError=safeError(message.errorCode);halted=true;}
             elseif((job.action==="play" || job.resume || job.season) && job.playEpoch!==playEpoch){lastError="SUPERSEDED";}
             elseif(job.season && !seasonCurrent(job.season)){lastError="SUPERSEDED";}
+            elseif(job.automatic && job.origin && !retryCurrent({origin=job.origin;job=job})){lastError="SUPERSEDED";}
             elseif(job.resume && !options.watch.valid(job.resume.lease)){lastError="SUPERSEDED";}
             elseif(message.errorCode||!message.data){lastError=safeError(message.errorCode);}
             elseif(job.action==="search")searchView=visible.publish("app.search",projectSearch(message.data));
@@ -236,7 +274,8 @@ namespace hongguo.app.navigation {
                 var previousError,previousEnded=playerError,mediaEnded;
                 sampleWatch(true);
                 var guard;
-                if(job.resume || message.warm || job.season)guard=lambda() !closed && playEpoch===job.playEpoch && !restriction()
+                if(job.resume || message.warm || job.season || job.automatic)guard=lambda() !closed && playEpoch===job.playEpoch && !restriction()
+                    && (!job.automatic || retryCurrent({origin=job.origin;job=job}))
                     && (!job.season || seasonCurrent(job.season)) && (!job.resume || options.watch.valid(job.resume.lease))
                     && (!message.warm || canAdoptCache(job));
                 var state=controller.openEpisode(job.id,,job.resume[["start"]],guard);
@@ -248,7 +287,9 @@ namespace hongguo.app.navigation {
                         var ui=controller.getPlayerWindow();watchInput={lease=playingLease;generation=state.generation;dir=job.playlist;eid=job.id;path=ui.currentFile};nextSample=0;
                     }
                     eofArmed=false;
-                    pendingNext,continuedGeneration=null,null;finishSeason();
+                    pendingNext,continuedGeneration=null,null;finishSeason();clearRetry();
+                    lastPlaybackJob={action="play";id=job.id;title=job.title;episodeNumber=job.episodeNumber;
+                        playlist=job.playlist;watchLease=job.watchLease;ownerId=job.origin.ownerId};
                 }
                 elseif(!closed && job.playEpoch===playEpoch){
                     // ui.loadFile can call onError synchronously before rejecting.
@@ -271,7 +312,7 @@ namespace hongguo.app.navigation {
             currentJob=null;busy=false;
             if(followPlaylist){
                 var r;
-                if(job.season)r=requestEpisode(followPlaylist,first.id,true,playingLease,null,job.season);
+                if(job.season)r=requestEpisode(followPlaylist,first.id,true,playingLease,null,job.season,job.origin,job.retryCount);
                 else r=requestEpisode(followPlaylist,job.resume.eid,false,job.resume.lease,job.resume);
                 if(r.errorCode){
                     lastError=r.errorCode;
@@ -294,6 +335,9 @@ namespace hongguo.app.navigation {
                         if(!eof){
                             mediaEnded=false;eofArmed=true;
                             if(pendingNext || seasonAdvance){pendingNext=null;continuedGeneration=null;finishSeason();}
+                            if(retryState[["job"]][["automatic"]]){
+                                clearRetry();continuedGeneration=null;continuation=null;
+                            }
                         }
                         else {
                             mediaEnded=eofArmed;
@@ -310,6 +354,45 @@ namespace hongguo.app.navigation {
             if(!p)p,atEof=readPlayback();
             return seasonAdvance===attempt && atEof && !playerError && p.generation===attempt.generation
                 && p.clipId===attempt.clipId && cacheOwner()===attempt.ownerId;
+        };
+        retryCurrent=function(r){
+            if(closed || !r || r.origin.epoch!==playEpoch || cacheOwner()!==r.origin.ownerId || restriction())return false;
+            var p,atEof=readPlayback();
+            return p.generation===r.origin.generation && p.clipId===r.origin.clipId
+                && (!r.job.automatic || (options.autoAdvance!==false && atEof && !playerError));
+        };
+        cancelRetry=function(token){
+            if(!retryState || playFailure[["jobId"]]!==token)return {errorCode="SUPERSEDED"};
+            retryState.due=null;
+            if(syncPlayerStatus)syncPlayerStatus();
+            return {cancelled=true};
+        };
+        retryPlay=function(token,automatic=false){
+            var r=retryState;
+            if(!r || playFailure[["jobId"]]!==token || !retryCurrent(r) || !recovery.allowed(playFailure.code))return {errorCode="SUPERSEDED"};
+            if(busy)return {errorCode="BUSY"};
+            var job=..table.assign({},r.job);
+            // A manual click is one attempt, not another endless automatic cycle.
+            job.retryCount=automatic ? r.count+1 : recovery.maxAttempts;
+            if(job.season){
+                seasonAdvance=..table.assign({},job.season);job.season=seasonAdvance;
+                continuation="openingSeason";
+            }
+            var receipt;
+            if(job.action==="seasonLookup"){
+                serial++;job.jobId=serial;
+                seasonLookup=options.beginNextSeason({id=job.id;title=job.title});
+                if(seasonLookup){seasonAdvance.lookupJob=job;continuation="findingSeason";receipt={accepted=true;jobId=serial};}
+                else receipt={errorCode="SOURCE_UNAVAILABLE"};
+            }
+            else receipt=submit(job);
+            if(receipt.accepted){retryState=null;playFailure=null;}
+            else {
+                r.due=null;
+                if(job.season)finishSeason("failed");
+            }
+            if(syncPlayerStatus)syncPlayerStatus();
+            return receipt;
         };
         var visibleVisit=function(id){
             return id && detailVisit===id && seriesResult[["jobId"]]===id && !seriesResult.errorCode
@@ -370,6 +453,16 @@ namespace hongguo.app.navigation {
                 }
             }
             if(!closed && maybeAdvance)maybeAdvance();
+            if(retryState){
+                var r=retryState;
+                if(!retryCurrent(r)){
+                    if(retryState===r){
+                        if(restriction())retryState=null;
+                        else clearRetry();
+                    }
+                }
+                elseif(!busy && r.due!==null && ..time.tick()>=r.due)retryPlay(playFailure.jobId,true);
+            }
             if(!closed && watchInput && ..time.stamp()>=nextSample){nextSample=..time.stamp()+350;sampleWatch();}
             if(!closed && cache && ..time.stamp()>=nextCacheCheck){
                 var now=..time.stamp();nextCacheCheck=now+200;updateCache(now);
@@ -383,6 +476,13 @@ namespace hongguo.app.navigation {
             if(!ready)return {errorCode=lastError:"PROFILE_NOT_READY"};
 
             if(busy)return {errorCode="BUSY"};
+            if(job.action==="play" || job.season){
+                if(!job.origin){
+                    var p=controller.getPlaybackState();
+                    job.origin={epoch=playEpoch;generation=p.generation;clipId=p.clipId;ownerId=cacheOwner()};
+                }
+                if(!job.automatic)clearRetry();
+            }
             serial++;job.jobId=serial;currentJob=job;busy=true;lastError=null;
             if(job.action==="play")playFailure=null;
             if(!job.automatic && (job.action==="play" || job.resume)){
@@ -409,7 +509,7 @@ namespace hongguo.app.navigation {
             if(syncPlayerStatus)syncPlayerStatus();
             return {accepted=true;jobId=job.jobId};
         };
-        requestEpisode=function(playlist,id,automatic=false,ticket,resume,season){
+        requestEpisode=function(playlist,id,automatic=false,ticket,resume,season,origin,retryCount){
             if(resume && !options.watch.valid(ticket))return {errorCode="SUPERSEDED"};
             var ep;
             for(_,v in playlist[["episodes"]])if(v.id===id){
@@ -419,7 +519,8 @@ namespace hongguo.app.navigation {
             if(!validId(id)||!ep)return {errorCode="CLIP_NOT_FOUND"};
             if(!ep.playable)return {errorCode="ACCESS_DENIED"};
             return submit({action="play";id=id;title=episodeTitle(playlist,ep);episodeNumber=ep.number;
-                playlist=..table.clone(playlist);playEpoch=playEpoch;automatic=automatic;watchLease=ticket;resume=resume;season=season});
+                playlist=..table.clone(playlist);playEpoch=playEpoch;automatic=automatic;watchLease=ticket;resume=resume;season=season;
+                origin=origin;retryCount=retryCount});
         };
         playlistIntent=function(action,id,context){
             var p=controller.getPlaybackState();
@@ -490,7 +591,8 @@ namespace hongguo.app.navigation {
                 var plan=catalogModel.nextEpisode(playingSeries,p.clipId);
                 if(!plan)return;
                 if(plan.kind==="next"){
-                    pendingNext={generation=p.generation;clipId=p.clipId;episode=plan.episode;playlist=playingSeries};
+                    pendingNext={generation=p.generation;clipId=p.clipId;episode=plan.episode;playlist=playingSeries;
+                        ownerId=cacheOwner();epoch=playEpoch};
                     continuation="waiting";
                 }
                 else {
@@ -518,7 +620,18 @@ namespace hongguo.app.navigation {
                 var lookup=seasonLookup,result=lookup.poll();
                 if(!result || seasonLookup!==lookup)return;
                 seasonLookup=null;
-                if(result.errorCode){finishSeason("seasonUnknown",result.errorCode);return;}
+                if(result.errorCode){
+                    var job=seasonAdvance.lookupJob;
+                    if(!job){
+                        serial++;
+                        job={action="seasonLookup";jobId=serial;id=playingSeries.id;title=playingSeries.title;
+                            playEpoch=playEpoch;automatic=true;episodeNumber=1;season=seasonAdvance;
+                            origin={epoch=playEpoch;generation=p.generation;clipId=p.clipId;ownerId=cacheOwner()}};
+                    }
+                    reportPlayFailure(job,result.errorCode,"directory");
+                    continuation="seasonUnknown";seasonLookupError=result.errorCode;return;
+                }
+                clearRetry();
                 if(!validId(result.id) || result.id===playingSeries.id){finishSeason("complete");return;}
                 seasonAdvance.targetId=result.id;
             }
@@ -526,7 +639,9 @@ namespace hongguo.app.navigation {
                 if(!busy && continuation==="findingSeason"){
                     if(!seasonCurrent(seasonAdvance)){finishSeason();return;}
                     continuation="openingSeason";
-                    var job={action="series";id=seasonAdvance.targetId;season=seasonAdvance;playEpoch=playEpoch;automatic=true;episodeNumber=1};
+                    var previous=seasonAdvance.lookupJob;seasonAdvance.lookupJob=null;
+                    var job={action="series";id=seasonAdvance.targetId;season=seasonAdvance;playEpoch=playEpoch;automatic=true;episodeNumber=1;
+                        origin=previous[["origin"]];retryCount=previous[["retryCount"]]};
                     var receipt=submit(job);
                     if(receipt.errorCode){lastError=receipt.errorCode;reportPlayFailure(job,lastError,"directory");}
                 }
@@ -535,7 +650,7 @@ namespace hongguo.app.navigation {
             if(!pendingNext || busy)return;
             var next=pendingNext;
             pendingNext=null;
-            if(next.generation!==p.generation || next.clipId!==p.clipId)return;
+            if(next.generation!==p.generation || next.clipId!==p.clipId || next.ownerId!==cacheOwner() || next.epoch!==playEpoch || !atEof)return;
             continuation="opening";
             var receipt=requestEpisode(next.playlist,next.episode.id,true,playingLease);
             if(receipt.errorCode){lastError=receipt.errorCode;continuation="failed";}
@@ -545,6 +660,11 @@ namespace hongguo.app.navigation {
             var ui=controller.getPlayerWindow();
             if(!ui){playerOperation=null;projectedUi=null;projectedKey=null;listUi=null;listSeries=null;listGeneration=null;listStatusKey=null;return;}
             syncPlayerPlaylist(ui);
+            reportRuntimeFailure();
+            var failure=failureState();
+            if(!retryPrompt && failure[["canRetry"]])retryPrompt=..hongguo.playback.retryPrompt.create(ui,
+                function(token){return retryPlay(token);},function(token){return cancelRetry(token);});
+            if(retryPrompt)retryPrompt.update(failure,busy);
             // Optional for injected players; the public UI implements all three.
             if(type(ui[["beginOperation"]])!=="function" || type(ui[["endOperation"]])!=="function"
                 || type(ui[["setStatus"]])!=="function")return;
@@ -562,19 +682,22 @@ namespace hongguo.app.navigation {
                 operation=true;key="wait:"++tostring(p.generation);
                 message="正在等待，随后播放第 "++tostring(pendingNext.episode.number)++" 集…";
             }
-            elseif(playerError){
+            elseif(playerError && !playFailure){
                 key="media:"++playerError;kind="error";
                 message=playerError==="LINK_EXPIRED" ? "播放链接已失效，请手动重新打开。" : "当前媒体加载或播放失败，请手动重试。";
             }
             elseif(playFailure && playFailure.generation===p.generation){
                 var f=failureState();
-                key="failed:"++tostring(playFailure.jobId)++":"++playFailure.code++":"++tostring(f.suggestLogin);kind="error";
+                key="failed:"++tostring(playFailure.jobId)++":"++playFailure.code++":"++tostring(f.suggestLogin)++":"++tostring(f.retryIn);kind="error";
                 if(restricted(playFailure.code))message="访问受限，已停止后续换集请求。";
                 elseif(playFailure.nextSeason)message="下一季未打开，已保留本集；可手动选集。";
                 elseif(p.active)message=playFailure.automatic ? "下一集未打开，已保留本集；可手动重试。" : "切集失败，原播放已保留；可手动重试。";
                 else message="视频未打开，请手动重试。";
                 message++="（"++playFailure.code++"）";
-                if(f.suggestLogin)message++=halted ? "当前未登录，可在主窗口扫码登录，再重启客户端手动选集。" : "当前未登录，可在主窗口右上角扫码登录后手动重试。";
+                if(f.retryIn!==null)message=(f.nextSeason ? "下一季第 " : "第 ")++tostring(f.episodeNumber)++" 集准备失败（"++f.code++"），"
+                    ++tostring(f.retryIn)++" 秒后自动重试 "++tostring(f.retryCount+1)++"/"++tostring(f.retryLimit)++" · 可立即重试或停止";
+                elseif(f.canRetry)message++=" · 点击下方按钮直接重试";
+                if(f.suggestLogin && f.retryIn===null)message++=halted ? "当前未登录，可在主窗口扫码登录，再重启客户端手动选集。" : "当前未登录，可在主窗口右上角扫码登录后手动重试。";
             }
             elseif(mediaEnded && continuation==="complete"){
                 key="complete";message="已到最后一集 · 点击重播本集";kind="ended";
@@ -605,6 +728,8 @@ namespace hongguo.app.navigation {
         };
         var canRetryStartup=lambda() allowSetup && !closed && !ready && !initializing && lastError!=="PROFILE_ACCOUNT_RESET_FAILED" && !restriction();
         var api={
+            retryPlayback=function(token){return retryPlay(token);};
+            cancelPlaybackRetry=cancelRetry;
             retryStartup=function(){
                 if(!canRetryStartup())return {errorCode=restriction():"INITIALIZING"};
                 initializing=true;lastError=null;
@@ -686,6 +811,7 @@ namespace hongguo.app.navigation {
                 closed=true;gate.close(key);parent.clearInterval(interval);
                 stopWatch();playEpoch++;staged,stagedWarm,cachedMessage=null,null,null;clearContinuation();
                 if(cache)cache.close();
+                clearRetry();if(retryPrompt){retryPrompt.close();retryPrompt=null;}
                 server.closeClip();controller.destroy();server.stop();
                 // Channel.close is local, not a cross-thread wakeup: enqueue stop.
                 // At most one job is outstanding; capacity two lets a late result

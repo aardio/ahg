@@ -23,7 +23,10 @@ namespace hongguo.app.episodePrefetch {
                 while(work.output.len()){
                     var r=work.output.receive(0);
                     if(!r)break;
-                    if(candidate===work)candidate.warm=r.warm;
+                    if(candidate===work){
+                        if(r.discard)discard();
+                        elseif(r.warm)candidate.warm=r.warm;
+                    }
                 }
                 if(done){
                     ..raw.closeHandle(handle);handle=null;
@@ -39,7 +42,9 @@ namespace hongguo.app.episodePrefetch {
             poll=poll;
             offer=function(target){
                 if(handle || candidate)return false;
-                var cancel,out=..thread.event(,true,false),..thread.channel(3);
+                // Initial model plus <= 8 geometric prefix snapshots. Capacity
+                // also permits a retiring task to finish without a UI consumer.
+                var cancel,out=..thread.event(,true,false),..thread.channel(10);
                 if(!cancel.handle)return false;
                 handle=..thread.create(function(factory,cfg,key,id,cancel,out){
                     import hongguo.app.requestGate;

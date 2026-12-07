@@ -8,7 +8,7 @@ import hongguo.app.webSearch;
 import hongguo.app.watchHost;
 import hongguo.app.navigation;
 
-var mainForm = win.form(text="红果桌面客户端 v1.6";right=1160;bottom=780;bgcolor=0x140F0D);
+var mainForm = win.form(text="红果桌面客户端 v1.7";right=1160;bottom=780;bgcolor=0x140F0D);
 
 if(!_AARDIO_AUTOS_INVOKED){
 	var atom,hwnd = mainForm.atom("ahg1F2B616D6E874453BD475B4159819D92");
@@ -97,6 +97,8 @@ wb.export({
     };
     openEpisode=function(clipId,jobId){ return navigation.openVisibleEpisode(clipId,jobId); };
     closeEpisode=function(){ return navigation.closeEpisode(); };
+    retryPlayback=function(jobId){return navigation.retryPlayback(jobId);};
+    cancelPlaybackRetry=function(jobId){return navigation.cancelPlaybackRetry(jobId);};
     resumeWatch=function(ref,sid,eid){return navigation.resumeWatch(ref,sid,eid);};
     clearWatchHistory=function(ref,revision){return watch.clear(ref,revision);};
     setWatchRecording=function(enabled){return watch.setRecording(enabled);};

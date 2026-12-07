@@ -103,9 +103,9 @@ namespace hongguo.media.session {
         return planOpenedSource(opened);
     };
 
-    var warmLimit=8*1024*1024;
-    // Worker only. Keep upstream bytes (not decoded video) in RAM. Publish a
-    // usable prefix early, then extend it at most once. No extra loopback session.
+    var warmLimit=16*1024*1024;
+    // Worker only. Bounded compressed bytes, not decoded frames. Publish at
+    // geometric checkpoints so a foreground yield retains useful partial work.
     warmHttp=function(spec,isCancelled,publish){
         if(!spec[["url"]] || isCancelled())return;
         var cfg=..table.assign({},spec,{connectTimeout=3000;requestTimeout=3500;receiveTimeout=3500});
@@ -128,11 +128,17 @@ namespace hongguo.media.session {
         if(first===size)return true;
         var prefix=..raw.buffer(size);
         ..raw.copy2(prefix,0,head,0,first);
+        var checkpoint=1024*1024;
         for(pos=first,size-1,512*1024){
             if(isCancelled())return;
             var count=..math.min(512*1024,size-pos);
             var bytes=source.read(pos,count);if(!bytes)return;
             ..raw.copy2(prefix,pos,bytes,0,count);
+            var end=pos+count;
+            if(end<size && end>=checkpoint && !isCancelled()){
+                publish(plan,..raw.slice(prefix,1,end));
+                checkpoint=end*2;
+            }
         }
         if(!isCancelled())publish(plan,prefix);
         return true;

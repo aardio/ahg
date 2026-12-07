@@ -1,0 +1,44 @@
+/* Project-owned action strip. No changes to the shared mpv UI; follows its actual
+   video HWND, including fullscreen. No timer, media, history or credentials here. */
+import win.ui;
+namespace hongguo.playback.retryPrompt {
+    create=function(ui,onRetry,onCancel){
+        if(!ui[["video"]][["hwnd"]])return;
+        var form=..win.form(text="播放重试";right=249;bottom=39;border="none";
+            mode="popup";exmode="toolwindow";hide=1;bgcolor=0x30261F;max=false;min=false);
+        form.autoQuitMessage=false;
+        form.add(
+            retry={cls="plus";text="重试这一集";left=4;top=4;right=150;bottom=36;notify=1;tabstop=1;font=LOGFONT(h=-14);z=1};
+            cancel={cls="plus";text="停止自动重试";left=154;top=4;right=246;bottom=36;notify=1;tabstop=1;font=LOGFONT(h=-12);z=2}
+        );
+        form.retry.skin({background={default=0xFF2969A8;hover=0xFF347FC4;active=0xFF1F568C};color={default=0xFFFFFFFF}});
+        form.cancel.skin({background={default=0xFF1F2630;hover=0xFF354D69};color={default=0xFFD8E0EC}});
+        var token,closed=false,last;
+        form.retry.oncommand=function(){if(token!==null)onRetry(token);};
+        form.cancel.oncommand=function(){if(token!==null)onCancel(token);};
+        return {
+            update=function(f,busy){
+                if(closed)return;
+                if(!f[["canRetry"]] || busy || !::User32.IsWindow(ui.video.hwnd)){form.show(false);last=null;return;}
+                var root=::User32.GetAncestor(ui.video.hwnd,2),rc=::RECT();
+                if(::User32.IsIconic(root) || !::User32.IsWindowVisible(root)){form.show(false);last=null;return;}
+                ::User32.GetWindowRect(ui.video.hwnd,rc);
+                var dx,dy=ui.dpiScale(1,1);
+                var w,h=250*dx,40*dy;
+                var x=rc.left+(rc.width-w)/2,y=rc.top+rc.height*0.68;
+                var auto=f.retryIn!==null;
+                var key=tostring(root)++"|"++tostring(x)++"|"++tostring(y)++"|"++tostring(auto)++"|"++tostring(f.jobId);
+                if(last!==key){
+                    form.owner=root;form.setPos(x,y,w,h);
+                    form.retry.setPos(4*dx,4*dy,(auto ? 146 : 242)*dx,32*dy);
+                    form.cancel.setPos(154*dx,4*dy,92*dx,32*dy);form.cancel.visible=auto;
+                    form.retry.text=f.nextSeason ? "重试下一季" : "重试第 "++tostring(f.episodeNumber)++" 集";
+                    token=f.jobId;last=key;
+                }
+                if(!form.visible)form.show(4/*_SW_SHOWNOACTIVATE*/);
+            };
+            close=function(){if(closed)return;closed=true;form.close();};
+            getForm=function(){return form;};
+        };
+    };
+}
