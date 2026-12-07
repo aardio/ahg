@@ -67,8 +67,8 @@ namespace hongguo.app.watchHost {
             if(next!==lease){
                 retire();lease=next;revision++;errorCode=null;
                 ownerKind=lease?(scope==="guest"?"guest":"account"):null;
-                if(lease){store,errorCode=..hongguo.app.watchStore.create({path=router.pathFor(lease)});
-                    if(store)session=..hongguo.app.watchSession.create(store);}
+                if(lease){store,errorCode=..hongguo.app.watchStore.create({path=router.pathFor(lease);modelOptions={rolling=true}});
+                    if(store)session=..hongguo.app.watchSession.create(store,{retryMs=3000});}
             }
             if(store)return lease;
         };
@@ -77,7 +77,8 @@ namespace hongguo.app.watchHost {
             if(!active)return;
             if(valid(active.lease) && active){
                 var result,err=session.observe(active.watchId,{sequence=active.seq+1;kind="close"});
-                if(result[["saved"]] || err)revision++;if(err)errorCode=err;
+                if(result[["saved"]]){revision++;errorCode=null;}
+                elseif(err && err!==errorCode){errorCode=err;revision++;}
             }
             active=null;
         };
@@ -92,9 +93,11 @@ namespace hongguo.app.watchHost {
             };
             begin=function(ticket,dir,eid){
                 stop();if(!valid(ticket))return;
-                var registered,err=store.registerSeries(dir);
-                if(!registered){errorCode=err;revision++;return;}
-                var started;started,err=session.begin(dir.id,eid);if(!started){errorCode=err;revision++;return;}
+                var saved,err=store.openEpisode(dir,eid);
+                if(!saved){if(err!==errorCode){errorCode=err;revision++;}return;}
+                var started;started,err=session.begin(dir.id,eid);
+                errorCode=err;revision++;
+                if(!started)return;
                 session.observe(started.watchId,{sequence=1;kind="ready"});
                 active={lease=ticket;watchId=started.watchId;seq=1};
                 return true;

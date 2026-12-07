@@ -60,7 +60,7 @@ namespace hongguo.playback.windowClose {
                     ::User32.ShowWindow(video.hwnd,0);
                 }
                 ::User32.ShowWindow(ui.hwnd,0);
-                ui.setInterval(function(){
+                var finish=function(){
                     if(reading)return;
                     if(!worker){
                         if(player.context){
@@ -77,7 +77,7 @@ namespace hongguo.playback.windowClose {
                         }
                     }
                     if(worker){
-                        if(!..thread.wait(worker,0))return;
+                        if(::Kernel32.WaitForSingleObject(worker,0)!==0)return;
                         var rc=..thread.getExitCode(worker);
                         ..raw.closeHandle(worker);worker=null;
                         // Unknown native state: keep the hidden, bounded slot.
@@ -85,12 +85,15 @@ namespace hongguo.playback.windowClose {
                     }
                     if(::User32.DestroyWindow(ui.hwnd))retired--;
                     return 0;
-                },25);
+                };
+                // On application exit there may be no next player timer tick.
+                // Hand off now when safe; only poll or defer inside event dispatch.
+                if(finish()!==0)ui.setInterval(finish,25);
             };
         };
         // Permit a new player while one old context drains, but not an unbounded
         // pile of hidden windows if native shutdown itself never completes.
-        return {attach=attach;canOpen=lambda() retired<2};
+        return {attach=attach;canOpen=lambda() retired<2;pending=lambda() retired>0};
     };
 }
 

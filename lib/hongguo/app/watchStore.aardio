@@ -26,9 +26,17 @@ namespace hongguo.app.watchStore {
         if(!lock){model.close();return null,"WATCH_STATE_LOCKED";}
         var closed=false,busy=false,loaded=false,loadBlocked=false,lastError,pending;
         var fail=function(code){lastError=code;return null,code;};
+        var releasePending=function(){
+            if(pending){
+                var result=pending.close();
+                if(result.handleOpen)return false;
+                pending=null;
+            }
+            return true;
+        };
         var saveCore=function(){
             if(loadBlocked)return fail("WATCH_STATE_INVALID");
-            if(pending)return fail("WATCH_STATE_CLEANUP_REQUIRED");
+            if(!releasePending())return fail("WATCH_STATE_CLEANUP_REQUIRED");
             var text=..JSON.stringify(model.snapshot());
             if(#text>maxBytes)return fail("WATCH_STATE_TOO_LARGE");
             var result=..fsys.atomicFile.write(path,text,{flush=true;replaceExisting=true});
@@ -75,26 +83,23 @@ namespace hongguo.app.watchStore {
         };
         var mutate=function(method,...){
             if(loadBlocked)return fail("WATCH_STATE_INVALID");
-            if(pending)return fail("WATCH_STATE_CLEANUP_REQUIRED");
+            if(!releasePending())return fail("WATCH_STATE_CLEANUP_REQUIRED");
             var before=model.snapshot();
             var ran,result,code=call(model[[method]],model,...);
             if(!ran){model.restore(before);return fail("WATCH_OPERATION_FAILED");}
             if(result===null||result===false)return result,code;
-            var saved,saveError=saveCore();
-            if(!saved){model.restore(before);return null,"WATCH_STATE_NOT_SAVED";}
+            var wrote,saved=call(saveCore,null);
+            if(!wrote || !saved){model.restore(before);return fail("WATCH_STATE_NOT_SAVED");}
             return result;
         };
         var cleanupCore=function(){
-            if(pending){
-                var result=pending.close();
-                if(result.handleOpen)return fail("WATCH_STATE_CLEANUP_REQUIRED");
-                pending=null;
-            }
+            if(!releasePending())return fail("WATCH_STATE_CLEANUP_REQUIRED");
             if(!loadBlocked)lastError=null;
             return true;
         };
         var api={
             registerSeries=function(s){return guarded(mutate,"registerSeries",s);};
+            openEpisode=function(s,eid){return guarded(mutate,"openEpisode",s,eid);};
             record=function(sid,eid,pos,duration,ended){return guarded(mutate,"record",sid,eid,pos,duration,ended);};
             markEnded=function(sid,eid,duration){return guarded(mutate,"markEnded",sid,eid,duration);};
             forget=function(sid,eid){return guarded(mutate,"forget",sid,eid);};
@@ -132,6 +137,7 @@ namespace hongguo.app.watchStore {
 hongguo.app.watchStore.create(options) = 本机原子持久化观看状态；默认LocalAppData下hongguo/watch-state.json；单写者锁、不联网
 hongguo.app.watchStore.create() = !hg_watch_store.
 !hg_watch_store.registerSeries(series) = 注册安全目录并立即原子保存
+!hg_watch_store.openEpisode(series,episodeId) = 实际加载后原子提交本集及目录；仅更新打开记录，不覆盖已有进度
 !hg_watch_store.getDirectory(seriesId) = 获取已注册目录快照；不代表当前平台播放授权
 !hg_watch_store.record(seriesId,episodeId,position,duration,ended) = 记录并保存；提交前失败回滚内存，完成标记仅用于自然EOF
 !hg_watch_store.markEnded(seriesId,episodeId,duration) = 标记自然结束并保存

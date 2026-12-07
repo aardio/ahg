@@ -23,8 +23,8 @@
   function watchCard(r,full){const ref=watch.ref,verb=r.completed?'重播':'续播',key=`watch:${r.seriesId}:${r.episodeId}`;
     const row=el('div',full?'history-row':'rec-card resume-card'),media=full?el('div','row-media'):row,c=el('div','copy');
     const title=el('h3','watch-title',r.title);title.title=r.title;
-    const brief=`第 ${r.number} 集 · ${r.completed?'已看完':clock(r.position)}`;
-    const progress=brief+(r.completed?' · 可重播':' / '+clock(r.duration));
+    const brief=`第 ${r.number} 集 · ${r.completed?'已看完':r.position>0?clock(r.position):'从头播放'}`;
+    const progress=brief+(r.completed?' · 可重播':r.position>0&&r.duration>0?' / '+clock(r.duration):'');
     const meta=el('p','meta',full?progress:brief);
     c.append(title);media.append(cover(r,true),c);
     const commands=el('div','watch-commands');

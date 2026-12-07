@@ -200,6 +200,7 @@ namespace hongguo.playback.playerController {
             };
             getPlaybackState=function(){ return projectState(active,playerUi !== null); };
             getPlayerWindow=function(){ return playerUi; };
+            isDrained=lambda() !submitting && !closing && !closeRequested && !playerUi && !closeWindows.pending();
             destroy=function(){
                 if(destroyed) return true;
                 destroyed = true;

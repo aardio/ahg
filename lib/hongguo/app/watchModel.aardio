@@ -15,6 +15,7 @@ namespace hongguo.app.watchModel {
         if(!validLimit(maxSeries)||maxSeries>10000)return null,"INVALID_OPTIONS";
         if(!validLimit(maxEntries)||maxEntries>100000)return null,"INVALID_OPTIONS";
         if(!finite(resumeBackoff)||resumeBackoff>60)return null,"INVALID_OPTIONS";
+        var rolling=options.rolling===true;
         var clock=options.clock;
         if(clock!==null&&type(clock)!="function")return null,"INVALID_OPTIONS";
 
@@ -50,13 +51,13 @@ namespace hongguo.app.watchModel {
                 var number=e.number;
                 if(!validLimit(number)||number>2000)return null,"INVALID_EPISODE_NUMBER";
                 if(seen[e.id])return null,"DUPLICATE_EPISODE";
-                seen[e.id]=true;
                 var duration=e.duration;if(duration===null)duration=0;
                 if(!finite(duration))return null,"INVALID_DURATION";
-                ..table.push(out.episodes,{id=e.id;number=number;title=text(e.title,256);duration=duration;playable=e.playable===true});
+                var episode={id=e.id;number=number;title=text(e.title,256);duration=duration;playable=e.playable===true};
+                seen[e.id]=episode;..table.push(out.episodes,episode);
             }
             out.episodeCount=..math.max(out.episodeCount,#out.episodes);
-            return out;
+            return out,null,seen;
         };
         var findEpisode=function(s,id){
             if(!s||!validId(id))return null;
@@ -71,21 +72,84 @@ namespace hongguo.app.watchModel {
             for(_,row in rows)row.seq=null;
             return rows;
         };
+        var removeSeries=function(sid){
+            for(key,e in history)if(e.seriesId===sid){history[key]=null;historyCount--;}
+            seriesMap[sid]=null;seriesCount--;
+        };
+        var pruneSeries=function(){
+            // Retain the series of the most recent visits, not the lowest IDs.
+            var recent={};
+            for(_,e in history)recent[e.seriesId]=..math.max(recent[e.seriesId]:0,e.seq);
+            var oldest,seq;
+            for(sid,_ in seriesMap){
+                var last=recent[sid]:0;
+                if(!oldest || last<seq || (last===seq && sid<oldest))oldest,seq=sid,last;
+            }
+            if(oldest)removeSeries(oldest);
+        };
+        var put=function(s,ep,pos,duration,completed){
+            var key=s.id++":"++ep.id;
+            if(!history[key]){
+                if(historyCount>=maxEntries){
+                    if(!rolling)return null,"RESOURCE_LIMIT";
+                    var oldest,seq;
+                    for(k,e in history)if(!oldest || e.seq<seq)oldest,seq=k,e.seq;
+                    history[oldest]=null;historyCount--;
+                }
+                historyCount++;
+            }
+            serial++;
+            history[key]={seriesId=s.id;episodeId=ep.id;episodeNumber=ep.number;episodeTitle=ep.title;
+                seriesTitle=s.title;position=pos;duration=duration;completed=completed;updatedAt=now();seq=serial};
+            return copyEntry(history[key]);
+        };
+        var compactDirectories=function(){
+            // Resume always fetches a fresh authorized directory. Keep only the
+            // metadata required by the retained history, not whole old catalogs.
+            for(sid,s in seriesMap){
+                var kept=[],prefix=sid++":";
+                for(_,ep in s.episodes)if(history[prefix++ep.id])..table.push(kept,ep);
+                s.episodes=kept;s.description="";
+            }
+        };
+        var installDirectory=function(s,byId){
+            if(!seriesMap[s.id])seriesCount++;
+            seriesMap[s.id]=s;
+            // Refresh display metadata without deleting history for missing episodes.
+            for(_,entry in history)if(entry.seriesId===s.id){
+                entry.seriesTitle=s.title;
+                var current=byId[entry.episodeId];
+                if(current){entry.episodeNumber=current.number;entry.episodeTitle=current.title;}
+            }
+        };
         var recordFn;
         var api={
             registerSeries=function(input){
                 var code=gate();if(code)return null,code;
-                var s,err=normalizeSeries(input);if(!s)return null,err;
-                if(!seriesMap[s.id]){if(seriesCount>=maxSeries)return null,"RESOURCE_LIMIT";seriesCount++;}
-                seriesMap[s.id]=s;
-                // Refresh display metadata, never delete history or treat an old
-                // playable flag as authority. Removed episodes remain history-only.
-                for(_,entry in history)if(entry.seriesId===s.id){
-                    entry.seriesTitle=s.title;
-                    var current=findEpisode(s,entry.episodeId);
-                    if(current){entry.episodeNumber=current.number;entry.episodeTitle=current.title;}
-                }
+                var s,err,byId=normalizeSeries(input);if(!s)return null,err;
+                if(!seriesMap[s.id] && seriesCount>=maxSeries)return null,"RESOURCE_LIMIT";
+                installDirectory(s,byId);
                 return copyDirectory(s);
+            };
+            openEpisode=function(input,episodeId){
+                var code=gate();if(code)return null,code;
+                var s,err,byId=normalizeSeries(input);if(!s)return null,err;
+                var ep=byId[[episodeId]];if(!ep)return null,"EPISODE_NOT_FOUND";
+                if(!ep.playable)return null,"EPISODE_UNAVAILABLE";
+                var key=s.id++":"++episodeId,old=history[key];
+                if(!rolling){
+                    if(!seriesMap[s.id] && seriesCount>=maxSeries)return null,"RESOURCE_LIMIT";
+                    if(!old && historyCount>=maxEntries)return null,"RESOURCE_LIMIT";
+                }
+                if(!seriesMap[s.id] && seriesCount>=maxSeries)pruneSeries();
+                installDirectory(s,byId);
+                // A file-loaded checkpoint updates recency but never overwrites
+                // known progress/completion with an unobserved playback position.
+                var row;
+                if(old)row=put(s,ep,old.position,old.duration,old.completed);
+                else row=put(s,ep,0,ep.duration,false);
+                if(rolling)compactDirectories();
+                return row;
             };
             getDirectory=function(seriesId){
                 var code=gate();if(code)return null,code;
@@ -103,13 +167,7 @@ namespace hongguo.app.watchModel {
                 if(ended===null)ended=false;
                 if(type(ended)!="boolean")return null,"INVALID_OPTIONS";
                 position=..math.min(position,duration);
-                var key=seriesId++":"++episodeId,old=history[key];
-                if(!old&&historyCount>=maxEntries)return null,"RESOURCE_LIMIT";
-                if(!old)historyCount++;
-                serial++;
-                history[key]={seriesId=seriesId;episodeId=episodeId;episodeNumber=ep.number;episodeTitle=ep.title;
-                    seriesTitle=s.title;position=ended?duration:position;duration=duration;completed=ended;updatedAt=now();seq=serial};
-                return copyEntry(history[key]);
+                return put(s,ep,ended?duration:position,duration,ended);
             };
             markEnded=function(seriesId,episodeId,duration){
                 if(duration===null){
@@ -172,8 +230,7 @@ namespace hongguo.app.watchModel {
                 var code=gate();if(code)return null,code;
                 if(!validId(seriesId))return null,"INVALID_SERIES_ID";
                 if(!seriesMap[seriesId])return null,"SERIES_NOT_REGISTERED";
-                for(key,e in history)if(e.seriesId===seriesId){history[key]=null;historyCount--;}
-                seriesMap[seriesId]=null;seriesCount--;
+                removeSeries(seriesId);
                 return true;
             };
             getState=function(){
@@ -213,8 +270,10 @@ namespace hongguo.app.watchModel {
                     var number=rawEntry.episodeNumber;
                     if(!validLimit(number)||number>2000)return null,"INVALID_ENTRY";
                     var position=rawEntry.position,duration=rawEntry.duration;
-                    if(!finite(position)||!finite(duration)||!duration||position>duration)return null,"INVALID_ENTRY";
-                    if(type(rawEntry.completed)!="boolean" || (rawEntry.completed&&position!==duration))return null,"INVALID_ENTRY";
+                    if(!finite(position)||!finite(duration)||position>duration)return null,"INVALID_ENTRY";
+                    // Zero duration means opened but not yet measured. Only this
+                    // incomplete, zero-position case may have unknown duration.
+                    if(type(rawEntry.completed)!="boolean" || (rawEntry.completed&&(!duration||position!==duration)))return null,"INVALID_ENTRY";
                     var updatedAt=rawEntry.updatedAt,seq=rawEntry.seq;
                     if(!finite(updatedAt)||!validLimit(seq)||usedSeq[seq])return null,"INVALID_ENTRY";
                     usedSeq[seq]=true;
@@ -239,6 +298,7 @@ namespace hongguo.app.watchModel {
 hongguo.app.watchModel.create(options) = 无界面内存观看状态合同；不联网、不持久化、不保存媒体 URL
 hongguo.app.watchModel.create() = !hg_watch.
 !hg_watch.registerSeries(series) = 注册白名单目录；只保存 ID、集号、标题、时长和可播状态
+!hg_watch.openEpisode(series,episodeId) = 更新已加载分集的打开记录；rolling=true 时只保留最近历史及其目录元数据
 !hg_watch.getDirectory(seriesId) = 返回脱离内部引用的目录快照
 !hg_watch.record(seriesId,episodeId,position,duration,ended) = 记录进度；ended=true 才标记完成，越界位置会裁剪
 !hg_watch.markEnded(seriesId,episodeId,duration) = 标记自然结束，不负责选择下一集

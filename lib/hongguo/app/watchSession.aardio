@@ -7,6 +7,8 @@ namespace hongguo.app.watchSession {
         if(options===null)options={};if(type(options)!="table")return null,"INVALID_OPTIONS";
         var interval=options.checkpointMs;if(interval===null)interval=10000;
         if(!finite(interval)||interval>60000)return null,"INVALID_OPTIONS";
+        var retryMs=options.retryMs;if(retryMs===null)retryMs=0;
+        if(!finite(retryMs)||retryMs>60000)return null,"INVALID_OPTIONS";
         var clock=options.clock;if(clock===null)clock=..time.tick;
         if(type(clock)!="function")return null,"INVALID_OPTIONS";
         var prefix=..string.uuid(),serial=0,active,closed=false,busy=false;
@@ -22,7 +24,7 @@ namespace hongguo.app.watchSession {
             var t,code=now();if(t===null)return null,code;
             var entry,err=store.record(active.seriesId,active.episodeId,active.position,active.duration,ended);
             if(!entry)return null,err;
-            active.savedAt=t;active.savedPosition=entry.position;active.savedDuration=entry.duration;
+            active.savedAt=t;active.failedAt=null;active.savedPosition=entry.position;active.savedDuration=entry.duration;
             if(ended)active.completed=true;
             return {saved=true;completed=entry.completed};
         };
@@ -78,10 +80,13 @@ namespace hongguo.app.watchSession {
                 var force=kind!=="progress";
                 var due=active.savedAt===null || t<active.savedAt || t-active.savedAt>=interval;
                 var changed=active.position!==active.savedPosition || active.duration!==active.savedDuration;
+                var retryDue=active.failedAt===null || t<active.failedAt || t-active.failedAt>=retryMs;
                 var result={saved=false};
-                if((force||due)&&active.position!==null&&(changed||kind==="eof")){
+                if((force||(due&&retryDue))&&active.position!==null&&(changed||kind==="eof")){
                     var err;result,err=persist(kind==="eof");
-                    if(!result){active=previous;if(terminal)active=null;return null,err;}
+                    // The file retains its previous committed version, but keep
+                    // the latest verified sample for the next checkpoint/close.
+                    if(!result){if(terminal)active=null;else active.failedAt=t;return null,err;}
                 }
                 active.sequence=seq;
                 if(terminal){active=null;result.active=false;}else result.active=true;

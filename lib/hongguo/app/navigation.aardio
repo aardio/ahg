@@ -191,16 +191,21 @@ namespace hongguo.app.navigation {
 
         // Only the ACKed input, after its own file-loaded, may supply watch facts. Never use wall time.
         sampleWatch=function(force=false){
-            var w=watchInput;if(!w || !options.watch || playerError)return;
+            var w=watchInput;if(closed || !w || !options.watch || playerError)return;
             if(!options.watch.valid(w.lease)){watchInput=null;return;}
             var ui=controller.getPlayerWindow(),native=ui[["player"]];
             if(!native || !w.path || loadedPath!==w.path || ui.currentFile!==w.path || controller.getPlaybackState().generation!==w.generation)return;
             if(native.getProperty("path","string")!==w.path)return;
+            if(!w.started){
+                var now=..time.tick();
+                if(w.retryAt!==null && now<w.retryAt)return;
+                // Commit the actual loaded episode before asking for a time
+                // position. Paused/zero-position files still need a checkpoint.
+                w.started=options.watch.begin(w.lease,w.dir,w.eid);
+                if(!w.started){w.retryAt=now+3000;return;}
+            }
             var pos=native.getProperty("time-pos","double"),duration=native.getProperty("duration","double");
             if(type(pos)!=="number" || pos<=0 || type(duration)!=="number" || duration<=0)return;
-            if(!w.started){
-                w.started=true;if(!options.watch.begin(w.lease,w.dir,w.eid)){watchInput=null;return;}
-            }
             var paused=native.getProperty("pause","bool"),kind="progress";
             if(mediaEnded && eofArmed && native.getProperty("eof-reached","bool"))kind="eof";
             elseif(force || (paused && !w.paused))kind="pause";
@@ -287,6 +292,7 @@ namespace hongguo.app.navigation {
                         var ui=controller.getPlayerWindow();watchInput={lease=playingLease;generation=state.generation;dir=job.playlist;eid=job.id;path=ui.currentFile};nextSample=0;
                     }
                     eofArmed=false;
+                    sampleWatch(); // covers file-loaded delivered during native submission
                     pendingNext,continuedGeneration=null,null;finishSeason();clearRetry();
                     lastPlaybackJob={action="play";id=job.id;title=job.title;episodeNumber=job.episodeNumber;
                         playlist=job.playlist;watchLease=job.watchLease;ownerId=job.origin.ownerId};
