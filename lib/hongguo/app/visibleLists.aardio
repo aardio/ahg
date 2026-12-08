@@ -5,10 +5,12 @@ handle per related collection, never an ID union.
 
 import hongguo.app.catalogModel;
 import hongguo.discovery.model;
+import hongguo.discovery.web;
 import crypt.random;
 namespace hongguo.app.visibleLists {
     var sources={ ["web.search"]=true;["web.related"]=true;["app.search"]=true;["web.rank"]=true;["web.home"]=true;["app.rank"]=true;["app.recommend"]=true };
     var valid=..hongguo.app.catalogModel.validId, model=..hongguo.discovery.model;
+    var rankRoute=..hongguo.discovery.web.rankRoute;
     var text=function(v,max){if(type(v)=="string")return ..string.left(v,max,true);return "";};
     create=function(clock,historyTitle){
         if(clock===null)clock=..time.stamp;
@@ -40,7 +42,7 @@ namespace hongguo.app.visibleLists {
         };
         return {
             publish=function(source,rows,appendRef){
-                if(type(source)!="string" || !sources[source])return null,"INVALID_ACTION";
+                if(type(source)!="string" || (!sources[source] && !rankRoute(source)))return null,"INVALID_ACTION";
                 var sections;
                 if(source==="web.home" && ..table.isArray(rows[["sections"]])){sections=rows.sections;rows=rows.items;}
                 if(!..table.isArray(rows))return null,"INVALID_RESPONSE";
@@ -49,14 +51,15 @@ namespace hongguo.app.visibleLists {
                     // A growing related collection keeps its own handle so an
                     // already selected member remains valid while new seasons arrive.
                     if(source==="web.related")slot=handles[appendRef];
-                    elseif(source==="app.recommend")slot=slots[source];
+                    elseif(rankRoute(source) || source==="app.recommend" || source==="app.rank")slot=slots[source];
                     if(slot[["source"]]!==source || slot.handle!==appendRef)return null,"LIST_NOT_FOUND";
                 }
                 else {
                     seq++;slot={handle=prefix++tostring(seq);members={};observations={};count=0;source=source};
                 }
                 var items=[],members=slot.members,observations=slot.observations,stamp=clock();
-                var limit=sections ? 16*64 : source==="app.recommend" ? 500 : source==="web.related" ? 51 : 50;
+                var paged=rankRoute(source) || source==="app.recommend" || source==="app.rank";
+                var limit=sections ? 16*64 : paged ? 500 : source==="web.related" ? 51 : 50;
                 for(i=1;..math.min(#rows,limit)){
                     if(slot.count>=limit)break;
                     var row=rows[i],sid=row[["id"]];if(!valid(sid) || members[sid])continue;
@@ -133,7 +136,7 @@ namespace hongguo.app.visibleLists {
             observations=function(handle,sid){
                 if(!title(handle,sid))return null,"LIST_NOT_FOUND";
                 var values=[],now=clock();
-                for(_,source in ["web.rank","web.home","app.rank","app.recommend","app.search"]){
+                for(_,source in ["web.rank","web.rank.real","web.rank.comic","web.rank.ai","web.home","app.rank","app.recommend","app.search"]){
                     var o=slots[[source]][["observations"]][[sid]];
                     if(o && fresh(o.observedAt,now))..table.push(values,..table.clone(o));
                 }

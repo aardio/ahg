@@ -74,6 +74,11 @@ namespace hongguo.discovery.app {
             card.disablePlay=card.disablePlay || m.flag(parent[["disable_play"]]);
             // Retain availability instead of promising that a discovery card is playable.
             card.heatText=m.text(parent[["rec_text_item"]][["RecommendText"]],card.heatText);
+            if(kind==="recommend"){
+                // The series' followed count is a collection count; episode diggs and play counts are not.
+                var favorites=m.count(node.followed_cnt);
+                if(favorites!==null && !#card.favoriteText)card.favoriteText=tostring(favorites)++"收藏";
+            }
             if(!seen[card.id]){seen[card.id]=true;..table.push(items,card);}
         };
         var function walk(cells,depth){
@@ -108,7 +113,7 @@ namespace hongguo.discovery.app {
         var get=function(kind,options){
             var pairs,err,o=buildPairs(kind,options);
             if(!pairs)return null,err,{networkRequests=0};
-            var root,diag;root,err,diag=client.request("discovery",pairs);
+            var root,diag;root,err,diag=client.request("discovery",pairs,,,kind==="recommend");
             if(!root)return null,err,diag;
             var page;page,err=parsePage(root,kind,o);return page,err,diag;
         };

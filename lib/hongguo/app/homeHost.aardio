@@ -1,13 +1,14 @@
 /*
-UI-thread owner of four fixed shelves and the recommendation feed. No JS-provided sources or cursors.
+UI-thread owner of fixed ranking and recommendation feeds. Cursors stay in the worker.
 */
 
 import thread.channel;
 import hongguo.app.jobLane;
 import hongguo.app.homeModel;
+import hongguo.discovery.web;
 namespace hongguo.app.homeHost {
-    var sources=["web.rank","web.home","app.recommend","app.rank"];
-    var policy=..hongguo.app.policy,gate=..hongguo.app.requestGate;
+    var sources=["web.rank","web.rank.real","web.rank.comic","web.rank.ai","app.recommend","app.rank"];
+    var policy=..hongguo.app.policy,gate=..hongguo.app.requestGate,rankRoute=..hongguo.discovery.web.rankRoute;
     create=function(parent,nav,options){
         if(options===null)options={};
         var key=nav.getContentGate(),input=..thread.channel(2),output=..thread.channel(2);
@@ -17,9 +18,10 @@ namespace hongguo.app.homeHost {
             import hongguo.app.homeModel;
             var worker,err=hongguo.app.nativeWorker.create(table.assign({},config,{enableContent=true;contentOnly=true;enableWatch=false}));
             if(!worker)return null,err;
-            var recListId;
-            var closeRec=function(){
-                if(recListId){worker.run({action="contentCloseList";listId=recListId});recListId=null;}
+            var lists={};
+            var closeList=function(source){
+                var id=lists[source];if(!id)return;
+                worker.run({action="contentCloseList";listId=id});lists[source]=null;
             };
             return {close=worker.close;run=function(job){
                 if(job.action==="summary")return worker.run({action="contentCardSummary";seriesId=job.id});
@@ -33,33 +35,27 @@ namespace hongguo.app.homeHost {
                     if(part[["status"]]!=="ok")return null,part[["errorCode"]]:"INVALID_RESPONSE";
                     return hongguo.app.contentModel.detailNotes(part.data,job.id);
                 }
-                if(job.source==="app.recommend"){
-                    var page,code;
-                    if(job.appendRef){
-                        if(!recListId)return null,"END_OF_LIST";
-                        page,code=worker.run({action="contentNextPage";listId=recListId});
-                    }
-                    else {
-                        closeRec();
-                        page,code=worker.run({action="contentOpenList";source=job.source});
-                    }
-                    if(!page)return null,code;
-                    recListId=page.listId;
-                    if(page.hasMore!==true)closeRec();
-                    var items,err=hongguo.app.homeModel.project(job.source,page);
-                    if(!items)return null,err;
-                    return {items=items;pageCount=page.pageCount;hasMore=page.hasMore===true;stopReason=page.stopReason};
+                var source=job.source,page,code;
+                if(job.appendRef){
+                    if(!lists[source])return null,"END_OF_LIST";
+                    page,code=worker.run({action="contentNextPage";listId=lists[source]});
                 }
-                var page,code=worker.run({action="contentOpenList";source=job.source});
+                else {
+                    closeList(source);
+                    page,code=worker.run({action="contentOpenList";source=source});
+                }
                 if(!page)return null,code;
-                if(page.listId)worker.run({action="contentCloseList";listId=page.listId});
-                return hongguo.app.homeModel.project(job.source,page);
+                lists[source]=page.listId;
+                if(page.hasMore!==true)closeList(source);
+                var items,err=hongguo.app.homeModel.project(source,page);
+                if(!items)return null,err;
+                return {items=items;pageCount=page.pageCount;hasMore=page.hasMore===true;stopReason=page.stopReason};
             }};
         };
         var handle=..hongguo.app.jobLane.start(input,output,factory,options,key);
         var initializing=!!handle,ready=false,initError,closed=false,attempted=false;
         if(!handle)initError="SOURCE_UNAVAILABLE";
-        var queue=[],flight,serial=0,epoch=0,revision=1,shelves={},discoverCompleted=0;
+        var queue=[],flight,serial=0,epoch=0,revision=1,shelves={};
         var fresh=function(s){shelves[s]={source=s;phase="idle";items=[]};};
         for(_,s in sources)fresh(s);
         var change=function(g,phase,code){g.phase=phase;g.errorCode=code;revision++;};
@@ -123,31 +119,27 @@ namespace hongguo.app.homeHost {
                         summaryJob.phase=code ? "error" : "ok";
                         if(code)summaryJob.errorCode=policy.safeError(code);
                     }
-                    elseif(job.action==="discover" || job.epoch===epoch){
+                    elseif(job.epoch===epoch){
                         var g=shelves[job.source];var code=gate.check(key):m.errorCode;
-                        var rec=job.source===recSource;
-                        if(rec && code==="END_OF_LIST"){
+                        if(job.action==="feed")g.completed=job.jobId;
+                        if(code==="END_OF_LIST"){
                             g.hasMore=false;change(g,#g.items?"ok":"empty");
                         }
                         elseif(code)change(g,policy.restricted(code)?"blocked":"error",policy.safeError(code));
                         else {
-                            var rows=m.data;if(rec)rows=m.data[["items"]];
-                            var view,err=nav.publishShelf(job.source,rows,job.appendRef);
+                            var view,err=nav.publishShelf(job.source,m.data[["items"]],job.appendRef);
                             if(!view)change(g,"error",policy.safeError(err));
                             else {
-                                g.listRef=view.listRef;g.sections=view.sections;
+                                g.listRef=view.listRef;
                                 if(job.appendRef)..table.append(g.items,view.items);else g.items=view.items;
-                                if(rec){
-                                    if(!job.appendRef)g.previewCount=..math.min(4,#g.items);
-                                    g.pageCount=m.data.pageCount;g.hasMore=m.data.hasMore;
-                                    g.stopReason=m.data.stopReason;g.noNew=job.appendRef && !#view.items;
-                                }
+                                if(job.source===recSource && !job.appendRef)g.previewCount=..math.min(4,#g.items);
+                                g.pageCount=m.data.pageCount;g.hasMore=m.data.hasMore;
+                                g.stopReason=m.data.stopReason;g.noNew=!!job.appendRef && !#view.items;
                                 change(g,#g.items?"ok":"empty");
                             }
                         }
                     }
-                    if(job.action==="discover")discoverCompleted=job.jobId;
-                    if(job.action==="shelf" || job.action==="discover")revision++;
+                    elseif(job.action==="shelf")revision++; // Release busy after a cancelled home batch.
                 }
             }
             pump();
@@ -158,11 +150,12 @@ namespace hongguo.app.homeHost {
             tick();if(closed || (!initializing && !flight && !pendingNotes && !#queue)){interval=null;return 0;}
         },45);};
         if(initializing)arm();
+        var loading=function(){return flight[["action"]]==="shelf" || flight[["action"]]==="feed" || #queue>0;};
         var preflight=function(){
             if(closed)return "CONTROLLER_CLOSED";
             var code=gate.check(key);if(code)return code;
             if(initializing)return "INITIALIZING";if(!ready)return initError;
-            if(flight[["action"]]==="shelf" || flight[["action"]]==="discover" || #queue)return "BUSY";
+            if(loading())return "BUSY";
         };
         var enqueue=function(s){nav.dropShelf(s);fresh(s);change(shelves[s],"queued");..table.push(queue,s);};
         var autoPending=options.autoLoad===true;
@@ -172,14 +165,28 @@ namespace hongguo.app.homeHost {
             if(seenRevision!==null && seenRevision!==revision && (!code || code==="BUSY"))return {ignored=true};
             if(code)return {errorCode=code};
             autoPending=false;epoch++;attempted=true;
-            // The optional App ranking is not part of a home refresh.
-            for(_,s in ["web.rank","web.home","app.recommend"])enqueue(s);
+            // Other categories load on demand; the independent App ranking is not refreshed here.
+            for(_,s in ["web.rank.real","web.rank.comic","web.rank.ai"]){nav.dropShelf(s);fresh(s);}
+            enqueue("web.rank");enqueue(recSource);
             arm();pump();return {accepted=true};
+        };
+        var loadFeed=function(source){
+            var code=preflight();if(code)return {errorCode=code};
+            if(flight || pendingNotes)return {errorCode="BUSY"};
+            if(..string.left(source,4)==="app."){
+                var cap=nav.getAppAvailability();
+                if(cap.initializing)return {errorCode="INITIALIZING"};
+                if(!cap.ready)return {errorCode="PROFILE_NOT_READY"};
+            }
+            var g=shelves[source];
+            if(g.hasMore===false)return {errorCode="END_OF_LIST"};
+            serial++;flight={action="feed";source=source;jobId=serial;epoch=epoch;appendRef=g.listRef};
+            change(g,"loading");input.send(flight);arm();return {accepted=true;requestId=serial};
         };
         var snapshot=function(since){
             if(since===revision)return {revision=revision;unchanged=true};
-            return {revision=revision;initializing=initializing;ready=ready;errorCode=initError;attempted=attempted;discoverCompleted=discoverCompleted;
-                busy=flight[["action"]]==="shelf" || flight[["action"]]==="discover" || #queue>0;shelves=..table.clone(shelves)};
+            return {revision=revision;generation=epoch;initializing=initializing;ready=ready;errorCode=initError;attempted=attempted;
+                busy=loading();batchLoading=flight[["action"]]==="shelf" || #queue>0;shelves=..table.clone(shelves)};
         };
         return {
             // Explicit public summary, no shelf/notes queue and never a directory or playback operation.
@@ -222,25 +229,15 @@ namespace hongguo.app.homeHost {
                 if(autoPending && !initializing && !flight && !#queue){autoPending=false;load();}
                 return snapshot(since);
             };
-            loadAppRank=function(){
-                var code=preflight();if(code)return {errorCode=code};
-                var cap=nav.getAppAvailability();if(!cap.ready)return {errorCode="PROFILE_NOT_READY"};
-                enqueue("app.rank");arm();pump();return {accepted=true};
+            loadRank=function(source){
+                if(!rankRoute(source))return {errorCode="INVALID_ACTION"};
+                return loadFeed(source);
             };
-            loadDiscover=function(){
-                var code=preflight();if(code)return {errorCode=code};
-                if(flight || pendingNotes)return {errorCode="BUSY"};
-                var cap=nav.getAppAvailability();
-                if(cap.initializing)return {errorCode="INITIALIZING"};
-                if(!cap.ready)return {errorCode="PROFILE_NOT_READY"};
-                var g=shelves[recSource];
-                if(g.hasMore===false)return {errorCode="END_OF_LIST"};
-                serial++;flight={action="discover";source=recSource;jobId=serial;appendRef=g.listRef};
-                change(g,"loading");input.send(flight);arm();return {accepted=true;requestId=serial};
-            };
+            loadAppRank=lambda() loadFeed("app.rank");
+            loadDiscover=lambda() loadFeed(recSource);
             cancel=function(){
                 if(closed)return {errorCode="CONTROLLER_CLOSED"};
-                if(flight[["action"]]==="discover")return {ignored=true};
+                if(flight[["action"]]==="feed")return {ignored=true};
                 autoPending=false;epoch++;queue=[];
                 for(_,g in shelves)if(g.phase==="loading" || g.phase==="queued")change(g,"cancelled");
                 return {cancelled=true};

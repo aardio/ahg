@@ -10,6 +10,7 @@ import hongguo.app.pageStore;
 namespace hongguo.app.content {
     var p=..hongguo.app.policy,c=..hongguo.app.catalogModel,m=..hongguo.app.contentModel;
     var sources=["web.home","web.rank","app.rank","app.recommend"];
+    var rankRoute=..hongguo.discovery.web.rankRoute;
     create=function(options){
         if(options===null)options={};if(type(options)!="table")return null,"INVALID_OPTIONS";
         if(options.clients!==null && type(options.clients)!="table")return null,"INVALID_OPTIONS";
@@ -78,7 +79,7 @@ namespace hongguo.app.content {
         var fetchList=function(source,o){
             var raw,err;
             if(source=="web.home")raw,err=request("web","getHome");
-            elseif(source=="web.rank")raw,err=request("web","getHotRank");
+            elseif(rankRoute(source))raw,err=request("web","getHotRank",source,o.page);
             elseif(source=="app.rank")raw,err=request("app","getRank",o);
             else raw,err=request("app","getRecommendations",o);
             if(!raw)return null,err;
@@ -87,12 +88,13 @@ namespace hongguo.app.content {
             return view,null,next;
         };
         var openList=function(source,o){
-            if(!..table.find(sources,source))return null,"INVALID_ACTION";
+            if(!rankRoute(source) && !..table.find(sources,source))return null,"INVALID_ACTION";
             var code=gate();if(code)return null,code;
             var normalized,err=initialOptions(source,o);if(!normalized)return null,err;
-            if(..string.left(source,4)=="app."){var ok;ok,err=store.canOpen();if(!ok)return null,err;}
+            var paged=source!=="web.home";
+            if(paged){var ok;ok,err=store.canOpen();if(!ok)return null,err;}
             var view,next;view,err,next=fetchList(source,normalized);if(!view)return null,err;
-            if(..string.left(source,4)=="app.")return store.open(source,{},view,next);
+            if(paged)return store.open(source,{},view,next);
             view.pageCount=1;view.paginationSupported=false;return view;
         };
         var batch=function(parts){
@@ -207,7 +209,7 @@ namespace hongguo.app.content {
 hongguo.app.content.create(options) = 无GUI只读业务服务；单worker持有。clients/profileLoader可注入；构造不联网
 hongguo.app.content.create() = !hg_content.
 !hg_content.getHome(options) = 默认官网首页/榜单与App榜单/推荐并列；逐源结果+partial；sources可显式选择
-!hg_content.openList(source,options) = source为web.home/web.rank/app.rank/app.recommend；App初始参数不接受游标
+!hg_content.openList(source,options) = web.home、web.rank（或 .real/.comic/.ai）、app.rank、app.recommend；初始参数不接受游标
 !hg_content.nextPage(listId) = 本机保存游标、冻结筛选/评论归属；一次请求，不自动翻页
 !hg_content.getList(listId) = 累积去重快照，不联网，不含服务端游标
 !hg_content.closeList(listId) = 释放列表；达到上限不会静默挤掉旧列表

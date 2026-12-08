@@ -8,7 +8,7 @@ import hongguo.app.webSearch;
 import hongguo.app.watchHost;
 import hongguo.app.navigation;
 
-var mainForm = win.form(text="红果桌面客户端 v1.8";right=1160;bottom=780;bgcolor=0x140F0D);
+var mainForm = win.form(text="红果桌面客户端 v1.9";right=1160;bottom=780;bgcolor=0x140F0D);
 
 if(!_AARDIO_AUTOS_INVOKED){
 	var atom,hwnd = mainForm.atom("ahg1F2B616D6E874453BD475B4159819D92");
@@ -93,6 +93,7 @@ mainForm.onDestroy=function(){
 var wb = web.view(mainForm,{userDataDir=io.appData("aar-hongguo/webview-v1")});
 var bridge={
     loadOnlineHome=function(revision){return home.load(revision);};
+    loadRank=function(source){return home.loadRank(source);};
     loadAppRank=function(){return home.loadAppRank();};
     loadDiscover=function(){return home.loadDiscover();};
     cancelHomeLoad=function(){return home.cancel();};

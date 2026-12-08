@@ -16,6 +16,8 @@ namespace hongguo.protocol.openCatalog {
     var reg=..hongguo.protocol.openRegistration;
     var origin="https://api5-normal-sinfonlinea.fqnovel.com";
     var maxBytes=4*1024*1024;
+    // Recommendation cards can include hundreds of nested episodes per series.
+    var responseLimit=lambda(discoveryFeed) discoveryFeed===true ? 12*1024*1024 : maxBytes;
     var validId=lambda(s) type(s)=="string" && ..string.match(s,"^[1-9][0-9]{3,24}$");
     var text=function(s){ if(type(s)!="string") return ""; return ..string.trim(s); };
     var idText=function(v){
@@ -111,7 +113,8 @@ namespace hongguo.protocol.openCatalog {
             ++"; store-region-src="++(profile.store_region_src:"")++"; install_id="++profile.install_id_str++"; ttreq="++profile.ttreq;
         return {url=origin++path++"?"++signed.query;method=method;headers=h;body=body};
     };
-    var send=function(req){
+    var send=function(req,discoveryFeed=false){
+        var limit=responseLimit(discoveryFeed);
         var http=..inet.whttp(req.headers["User-Agent"],"IE");
         http.ignoreCertErrors(false); http.setTimeouts(10000,15000,15000);
         if(!http.beginRequest(req.url,req.method)){ http.close();return null,"NETWORK_ERROR"; }
@@ -123,7 +126,7 @@ namespace hongguo.protocol.openCatalog {
         var chunks=[],total=0;
         for(chunk,size in http.eachRead(16384)){
             total+=#chunk;
-            if(total>maxBytes){ http.close();return null,"RESPONSE_TOO_LARGE"; }
+            if(total>limit){ http.close();return null,"RESPONSE_TOO_LARGE"; }
             ..table.push(chunks,chunk);
         }
         var readError=http.lastReadErrCode;
@@ -149,15 +152,16 @@ namespace hongguo.protocol.openCatalog {
         [263175]="DEVICE_REJECTED";[263176]="DEVICE_REJECTED";[101]="END_OF_LIST";
         [100103]="INVALID_REQUEST";[4000]="INVALID_REQUEST";[101142]="INVALID_REQUEST"
     };
-    decodeResponse=function(status,body){
+    decodeResponse=function(status,body,discoveryFeed=false){
+        var limit=responseLimit(discoveryFeed);
         if(status==401||status==403) return null,"AUTHENTICATION_REQUIRED";
         if(status==429) return null,"RATE_LIMITED";
         if(type(status)!="number") return null,"NETWORK_ERROR";
         if(status>=300&&status<400) return null,"REDIRECT_REFUSED";
         if(status<200||status>=300) return null,"HTTP_ERROR";
         if(type(body)!="string"||!#..string.trim(body)) return null,"EMPTY_RESPONSE";
-        if(#body>maxBytes) return null,"RESPONSE_TOO_LARGE";
-        var data=..JSON.strict.tryParse(body,{largeIntegers="string";maxBytes=maxBytes;maxDepth=96});
+        if(#body>limit) return null,"RESPONSE_TOO_LARGE";
+        var data=..JSON.strict.tryParse(body,{largeIntegers="string";maxBytes=limit;maxDepth=96});
         if(type(data)!="table"||..table.isArray(data)) return null,"INVALID_RESPONSE";
         for(_,code in [data.code,data.status_code,data[["BaseResp"]][["StatusCode"]]]){
             if(code===null) continue;

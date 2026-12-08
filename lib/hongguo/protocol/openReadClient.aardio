@@ -44,16 +44,18 @@ namespace hongguo.protocol.openReadClient {
         var send=options.transport:catalog.sendRequest,clock=options.clock:..time.stamp;
         var requests=0;
         return {
-            request=function(action,pairs,body,vid){
+            request=function(action,pairs,body,vid,discoveryFeed=false){
+                discoveryFeed=action==="discovery" && discoveryFeed===true;
                 var req,e=buildRequest(signer,profile,action,pairs,body,vid,clock());
                 if(!req)return null,e,{networkRequests=0};
                 requests++;
                 var response;
-                response,e=send(req);
+                response,e=send(req,discoveryFeed);
                 var diag={networkRequests=1;httpStatus=response[["status"]];responseBytes=#response[["body"]]};
                 if(!response)return null,e:"NETWORK_ERROR",diag;
                 var data,code;
-                data,e,code=catalog.decodeResponse(response.status,response.body);
+                if(action==="discovery" && response.status>=500 && response.status<600)return null,"SERVICE_TEMPORARY",diag;
+                data,e,code=catalog.decodeResponse(response.status,response.body,discoveryFeed);
                 diag.serviceCode=code;
                 return data,e,diag;
             };

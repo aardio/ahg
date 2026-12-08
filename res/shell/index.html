@@ -19,18 +19,19 @@
     <symbol id="arrow" viewBox="0 0 24 24"><path d="m9 5 7 7-7 7"/></symbol>
     <symbol id="watch-play" viewBox="0 0 24 24"><path fill="currentColor" stroke="none" d="M8 5.8a1 1 0 0 0-1.5.9v10.6a1 1 0 0 0 1.5.9l9.4-5.3a1 1 0 0 0 0-1.8Z"/></symbol>
     <symbol id="watch-detail" viewBox="0 0 24 24"><rect x="5" y="4" width="14" height="16" rx="2"/><path d="M9 9h6m-6 4h6m-6 4h3"/></symbol>
+    <symbol id="stat-like" viewBox="0 0 24 24"><path d="M7 21H4a1 1 0 0 1-1-1v-8a1 1 0 0 1 1-1h3m0 10V11l4.5-7.5a1.9 1.9 0 0 1 2.5 2l-.6 4.5H19a2 2 0 0 1 2 2.5l-1.5 7a2 2 0 0 1-2 1.5Z"/></symbol>
+    <symbol id="stat-save" viewBox="0 0 24 24"><path d="M6 4h12v17l-6-4-6 4Z"/></symbol>
+    <symbol id="stat-score" viewBox="0 0 24 24"><path d="m12 3 2.8 5.7 6.2.9-4.5 4.4 1.1 6.2-5.6-3-5.6 3 1.1-6.2L3 9.6l6.2-.9Z"/></symbol>
+    <symbol id="wheel" viewBox="0 0 24 24"><rect x="6.5" y="3" width="11" height="18" rx="5.5"/><path d="M12 7v4"/></symbol>
   </defs></svg>
   <header class="mast"><div class="wrap bar">
     <a class="wordmark" href="#home" aria-label="红果短剧首页"><svg aria-hidden="true" viewBox="0 0 40 40"><use href="#brand"/></svg><b>红果短剧</b></a>
-    <nav class="routes" aria-label="主导航"><a class="here" href="#home" aria-current="page">首页</a><a href="#ranks">排行</a><a href="#discover">发现</a><a href="#history">历史</a></nav>
+    <nav class="routes" aria-label="主导航"><a class="here" href="#home" aria-current="page">首页</a><a href="#ranks">榜单</a><a href="#app-ranks">APP 榜单</a><a href="#discover">发现</a><a href="#history">历史</a></nav>
     <div class="utility"><form class="search" role="search"><button type="submit" aria-label="搜索"><svg class="icon" aria-hidden="true"><use href="#search"/></svg></button><input id="query" type="search" placeholder="搜索剧名" aria-label="搜索剧名" maxlength="100" autocomplete="off"><button class="search-dismiss" type="button" aria-label="收起搜索">×</button></form><button class="login" id="account" type="button" aria-label="登录" aria-haspopup="dialog"><svg class="icon" aria-hidden="true"><use href="#user"/></svg><span>登录</span></button></div>
   </div></header>
   <div class="wrap" id="notice" role="status" hidden></div><main class="wrap" id="home-page">
     <section id="resume" class="resume-shelf" aria-labelledby="resume-heading" hidden><div class="shelf-head"><h2 id="resume-heading">继续观看</h2><a class="more" href="#history">观看历史 ›</a></div><div id="resume-items" class="rec-grid"></div></section>
-    <section class="rank shelf" aria-labelledby="rank-heading">
-      <div class="shelf-head"><h1 id="rank-heading"><span class="bars" aria-hidden="true"><i></i><i></i><i></i></span>热播榜</h1><div class="rank-tools"><button class="more" id="loadHome" type="button" disabled>加载首页</button><button class="more" id="cancelHome" type="button" hidden>停止</button><div class="stepper" hidden><button id="prev" type="button" aria-label="向前浏览热播榜"><svg class="icon back" aria-hidden="true"><use href="#arrow"/></svg></button><button id="next" type="button" aria-label="向后浏览热播榜"><svg class="icon" aria-hidden="true"><use href="#arrow"/></svg></button></div><a class="more" href="#ranks">完整榜单<svg class="icon" aria-hidden="true"><use href="#arrow"/></svg></a></div></div>
-      <div id="ranked" class="rank-track" aria-label="热播榜前六名"></div>
-    </section>
+
     <section id="rec-shelf" class="shelf rec" aria-labelledby="rec-heading" hidden>
       <div class="shelf-head"><h2 id="rec-heading">为你推荐</h2></div>
       <div class="rec-strip">
@@ -38,7 +39,14 @@
         <a class="more rec-more" href="#discover" data-key="home-discover" aria-label="发现更多" title="发现更多"><span>发现更多</span><svg class="icon" aria-hidden="true"><use href="#arrow"/></svg></a>
       </div>
     </section>
-    <section class="shelf zones" aria-labelledby="zones-heading"><div class="shelf-head zone-head"><h2 id="zones-heading">分区</h2><div id="tabs" class="tabs" role="tablist" aria-label="剧集分区"></div></div><div id="panels"></div></section>
+    <section class="rank shelf" aria-labelledby="rank-heading">
+      <div class="shelf-head hot-head">
+        <h1 id="rank-heading"><span class="bars" aria-hidden="true"><i></i><i></i><i></i></span>热播</h1>
+        <div id="hot-categories" class="segment" role="group" aria-label="热播分类"></div>
+        <div class="rank-tools"><button class="more" id="loadHome" type="button" disabled>加载首页</button><button class="more" id="cancelHome" type="button" hidden>停止</button><a class="more" href="#ranks" data-key="home-ranks">完整榜单<svg class="icon" aria-hidden="true"><use href="#arrow"/></svg></a></div>
+      </div>
+      <div id="home-hot-feed"></div>
+    </section>
   </main>
   <main class="wrap stage" id="stage" hidden></main>
   <script src="shell.js"></script>

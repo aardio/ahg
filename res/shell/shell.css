@@ -60,6 +60,26 @@ button.related-card:hover{background:#303035;color:var(--text)}.related-card[ari
   .rec-more .icon{width:18px;height:18px}
 }
 .discover-grid{margin-bottom:8px}.discover-grid .cover{width:100%}
-.discover-foot{display:grid;justify-items:center;text-align:center;gap:10px;padding:22px 0 18px;color:var(--muted);overflow-anchor:none}
-.discover-foot .shelf-note{padding:0}.discover-foot button[aria-disabled=true]{opacity:.58;cursor:default}
-@media(max-width:530px){.bar{gap:12px}.routes{gap:8px}.wordmark b{display:none}.utility{gap:8px}.login span{max-width:5em}}
+/* Vertical, incremental feeds; the two board pages retain the existing rank-row style. */
+.hot-head{justify-content:flex-start;gap:8px 16px;flex-wrap:wrap}
+.hot-head .rank-tools{margin-left:auto;flex-wrap:wrap}
+.resume-shelf:not([hidden])+.rec:not([hidden]),.rec[hidden]+.rank{margin-top:24px;border-top:1px solid var(--edge);padding-top:21px}
+.resume-shelf[hidden]+.rec[hidden]+.rank{margin-top:0;border-top:0;padding-top:0}
+.feed-list.zone-grid{align-items:start}
+.feed-list .poster-card{position:relative;text-align:left}
+.hot-card .rank-badge{position:absolute;left:7px;top:7px;padding:2px 6px;border-radius:4px;background:#161319d9;color:#fff;font-size:13px;font-weight:700;font-variant-numeric:tabular-nums}
+.hot-card.podium .rank-badge{background:#7c302b;color:#fff5ed}
+.card-info,.card-stats{display:flex;align-items:center;gap:3px 8px;color:var(--muted);font-size:12px;line-height:1.4;margin-top:4px}
+.card-genres{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.card-episodes,.card-stat{flex:none;white-space:nowrap;font-variant-numeric:tabular-nums}
+.card-stats{flex-wrap:wrap;gap:2px 9px;color:var(--secondary)}
+.card-stat{display:inline-flex;align-items:center;gap:3px}
+.card-stat .icon,.feed-hint .icon{width:13px;height:13px}
+.card-stat.rating{color:#ffbf87}
+.feed-foot{display:grid;justify-items:center;text-align:center;gap:9px;padding:22px 0 18px;color:var(--muted);overflow-anchor:none}
+.feed-foot .shelf-note{padding:0}.feed-foot button[aria-disabled=true]{opacity:.58;cursor:default}
+.feed-hint{display:inline-flex;align-items:center;gap:5px;font-size:12px}
+@media(max-width:1040px){.bar{gap:22px}.routes{gap:16px}.search{width:clamp(108px,16vw,190px)}}
+@media(max-width:700px){.bar{gap:12px}.routes{gap:9px}.search{width:30px}.hot-head .rank-tools{gap:9px}}
+@media(max-width:560px){.routes{gap:8px}.wordmark b{display:none}.utility{gap:8px}.login span{max-width:5em}}
+@media(max-width:365px){.bar{gap:8px}.routes{gap:4px}.routes a{min-width:28px;font-size:13px}}

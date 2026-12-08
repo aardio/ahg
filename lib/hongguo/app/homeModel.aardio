@@ -3,6 +3,7 @@ Display projection; the only URLs that may leave it are public poster thumbnails
 */
 import hongguo.app.catalogModel;
 import hongguo.discovery.model;
+import hongguo.discovery.web;
 namespace hongguo.app.homeModel {
     project=function(source,page){
         if(page[["source"]]!==source || !..table.isArray(page.items))return null,"INVALID_RESPONSE";
@@ -17,7 +18,7 @@ namespace hongguo.app.homeModel {
             var row={id=id;title=..string.left(v.title,256,true);episodeCount=..hongguo.discovery.model.count(v.episodeCount)};
             row.coverJpeg=..hongguo.app.catalogModel.publicCover(v.coverJpeg);
             if(type(v.description)=="string")row.description=..string.left(v.description,512,true);
-            if(source==="web.rank" || source==="app.rank")row.rank=..hongguo.discovery.model.count(v.rank);
+            if(..hongguo.discovery.web.rankRoute(source) || source==="app.rank")row.rank=..hongguo.discovery.model.count(v.rank);
             if(type(secName)==="string" && #secName)row.sectionName=..string.left(secName,32,true);
             var tags=cleanTags(v[["tags"]],5);if(#tags)row.tags=tags;
             var st=cleanTags(v[["statusTags"]],2);if(#st)row.statusTags=st;
@@ -43,7 +44,7 @@ namespace hongguo.app.homeModel {
             return {items=out;sections=sections};
         }
         else {
-            var limit=source==="app.recommend" ? 500 : 50;
+            var limit=500; // Keep the same bound as the lane's native pagination store.
             for(_,v in page.items){add(v);if(#out>=limit)break;}
         }
         return out;

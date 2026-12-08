@@ -3,6 +3,10 @@ import hongguo.protocol.openCatalog;
 import hongguo.discovery.model;
 namespace hongguo.discovery.web {
     var m=..hongguo.discovery.model;
+    var ranks={ ["web.rank"]="hot-drama";["web.rank.real"]="hot-real-drama";
+        ["web.rank.comic"]="hot-comic-drama";["web.rank.ai"]="hot-ai-drama" };
+    rankRoute=function(source){if(type(source)==="string")return ranks[source];};
+    var validPage=lambda(n) type(n)==="number" && n>=1 && n<=100 && n===..math.floor(n);
     parseRouterData=function(body){
         if(type(body)!="string" || #body>4*1024*1024)return null,"INVALID_RESPONSE";
         var pos=..string.indexOf(body,"_ROUTER_DATA");
@@ -53,22 +57,16 @@ namespace hongguo.discovery.web {
         }
         return {source="web.home";banners=banners;sections=sections;items=m.unique(all);paginationSupported=false};
     };
-    var content=function(root,key){
-        var found;
-        // Inspect route records only, not arbitrary nested records or related cards.
-        for(_,route in root[["loaderData"]]){
-            if(type(route[["content"]])=="table" && route.content[[key]]!==null){
-                if(found)return null,"AMBIGUOUS_RESPONSE";
-                found=route.content;
-            }
-        }
-        if(!found)return null,"INVALID_RESPONSE";
-        return found;
-    };
-    parseRank=function(root){
-        var c,e=content(root,"rankList");if(!c)return null,e;
-        if(!..table.isArray(c.rankList))return null,"INVALID_RESPONSE";
-        return {source="web.rank.hot";items=cards(c.rankList,"web.rank.hot");paginationSupported=false};
+    parseRank=function(root,source="web.rank",page=1){
+        var slug=rankRoute(source);
+        if(!slug || !validPage(page))return null,"INVALID_OPTIONS";
+        var route=root[["loaderData"]][["rank_"++slug++"/page"]],c=route[["content"]];
+        if(c[["isSuccess"]]!==true || !..table.isArray(c.rankList) || route.pageNum!==page)return null,"INVALID_RESPONSE";
+        var p=c[["pagination"]],total=m.count(p[["totalPages"]]);
+        if(p[["pageNum"]]!==page || total===null || (page>total && !(page===1 && total===0 && !#c.rankList)))return null,"INVALID_RESPONSE";
+        // Continue by verified page number on the same fixed route. Never follow a response URL.
+        var more=page<total;
+        return {source=source;items=cards(c.rankList,source);hasMore=more;next=more ? {page=page+1} : null};
     };
     parseSeries=function(root,sid){
         var page=root[["loaderData"]][["detail_page"]];
@@ -105,13 +103,20 @@ namespace hongguo.discovery.web {
             if(r.status==401 || r.status==403)return null,"AUTHENTICATION_REQUIRED",diag;
             if(r.status==429)return null,"RATE_LIMITED",diag;
             if(r.status>=300 && r.status<400)return null,"REDIRECT_REFUSED",diag;
+            if(r.status>=500 && r.status<600)return null,"SERVICE_TEMPORARY",diag;
             if(r.status!=200)return null,"HTTP_ERROR",diag;
+            if(!#r.body)return null,"EMPTY_RESPONSE",diag;
             var root;root,e=parseRouterData(r.body);if(!root)return null,e,diag;
             var page;page,e=parser(root,sid);return page,e,diag;
         };
         return {
             getHome=function(){return get("/",parseHome);};
-            getHotRank=function(){return get("/rank/hot-drama",parseRank);};
+            getHotRank=function(source="web.rank",page=1){
+                var slug=rankRoute(source);
+                if(!slug || !validPage(page))return null,"INVALID_OPTIONS",{networkRequests=0};
+                var path="/rank/"++slug;if(page>1)path++="?page="++tostring(page);
+                return get(path,lambda(root) parseRank(root,source,page));
+            };
             getSeries=function(sid){
                 if(!m.id(sid) || type(sid)!="string")return null,"INVALID_SERIES_ID",{networkRequests=0};
                 return get("/detail?series_id="++sid,parseSeries,sid);
@@ -123,7 +128,7 @@ namespace hongguo.discovery.web {
 /*****intellisense()
 hongguo.discovery.web.create() = 创建官网公开内容客户端；构造不联网\n!hg_web_discovery.
 !hg_web_discovery.getHome() = 官网首页轮播、分区、去重卡片；不等于 App 个性化推荐
-!hg_web_discovery.getHotRank() = 官网热播榜当前批次，不推测网页分页协议
+!hg_web_discovery.getHotRank(source,page) = 官网四类热播榜页；固定官网路由，按页面公布的页号翻页
 !hg_web_discovery.getSeries(seriesId) = 官网公开剧集卡片及展示指标，不返回预览目录充当全集
 !hg_web_discovery.getStats() = 请求统计
 hongguo.discovery.web.parseRouterData(html) = 仅解析内嵌严格 JSON，不执行网页 JavaScript
