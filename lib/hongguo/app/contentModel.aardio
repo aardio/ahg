@@ -1,5 +1,6 @@
 /* Display/business projections, not provider cursors or raw protocol records. */
 import hongguo.discovery.model;
+import hongguo.app.catalogModel;
 namespace hongguo.app.contentModel {
     var m=..hongguo.discovery.model;
     var text=function(v,max=8000){if(type(v)!="string")return "";return ..string.left(v,max,true);};
@@ -76,10 +77,21 @@ namespace hongguo.app.contentModel {
             rating=m.count(r.rating);likes=m.count(r.likes);created=m.count(r.created);source="web.series.review"});
         return out;
     };
-    // A single website display record: omit URLs, cursors, avatars and episode comments.
+    // A single website display record. Only allowlisted public thumbnails may leave it.
     detailNotes=function(v,sid){
         if(v[["id"]]!==sid || v[["source"]]!=="web.series")return null,"SERIES_MISMATCH";
         var out,code=webSummary(v,sid);if(!out)return null,code;
+        out.coverJpeg=..hongguo.app.catalogModel.publicCover(v.coverJpeg);
+        for(_,key in ["tags","statusTags"]){
+            if(!..table.isArray(v[key]))continue;
+            var tags=[],limit=(key==="tags") ? 4 : 2;
+            for(_,value in v[key]){
+                var tag=..string.trim(text(value,24));
+                if(!#tag || ..table.find(tags,tag))continue;
+                ..table.push(tags,tag);if(#tags>=limit)break;
+            }
+            if(#tags)out[key]=tags;
+        }
         out.description=text(v.description,4000);out.reviews=[];
         for(_,r in v.reviews){
             var body=text(r[["text"]],1200);if(!#..string.trim(body))continue;
