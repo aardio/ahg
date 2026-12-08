@@ -13,6 +13,7 @@ import hongguo.app.jobLane;
 import hongguo.app.episodePrefetch;
 import hongguo.app.playbackRetry;
 import hongguo.playback.retryPrompt;
+import hongguo.playback.title;
 namespace hongguo.app.navigation {
     var safeError=..hongguo.app.policy.safeError,restricted=..hongguo.app.policy.restricted;
     var catalogModel=..hongguo.app.catalogModel;
@@ -64,12 +65,28 @@ namespace hongguo.app.navigation {
         };
         var episodeTitle=catalogModel.episodeTitle;
         var closed=false;
+        var titleModel=..hongguo.playback.title;
+        var captionSid,captionFields,shownCaption,installingTitle;
+        var syncTitle=function(reset){
+            if(closed || installingTitle || !playingSeries)return;
+            var ui=controller.getPlayerWindow(),p=controller.getPlaybackState();
+            if(!p.active || type(ui[["setTitle"]])!=="function")return;
+            var sid=playingSeries.id;
+            if(sid!==captionSid)captionSid,captionFields=sid,null;
+            captionFields=titleModel.fields(sid,visible.playbackObservations(sid),captionFields);
+            var caption=titleModel.caption(p.title,captionFields);
+            if(reset || caption!==shownCaption){
+                shownCaption=caption;
+                ui.setTitle(caption);
+            }
+        };
+        var needsPlaybackSummary=lambda(sid) !closed && playingSeries[["id"]]===sid && !visible.hasPlaybackSummary(sid);
         var serial,playEpoch=0,0;
         var retirePlayback=function(){
             playEpoch++;playerError=null;clearRetry();lastPlaybackJob=null;mediaEnded=false;loadedPath=null;
             if(retryPrompt){retryPrompt.close();retryPrompt=null;}
             if(cache)cache.discard();
-            clearContinuation();
+            clearContinuation();captionSid,captionFields,shownCaption=null,null,null;
         };
         var playerDefaults={config="no";volume="20";["keep-open"]="yes"};
         if(useCache)..table.assign(playerDefaults,{cache="yes";["cache-secs"]="35";
@@ -88,6 +105,13 @@ namespace hongguo.app.navigation {
                 };
                 var factory=options.playerFactory : ..mpvPlayer.ui;
                 owned=factory(host,playerOptions);
+                var bar=owned[["chrome"]][["titlebar"]];
+                if(bar){
+                    // A portrait window has room for two lines, not necessarily one long caption.
+                    bar.stringFormatFlags=0x2000/*_StringFormatFlagsLineLimit*/;
+                    bar.valign="center";bar.hotkeyPrefix=0;
+                    bar.textPadding={left=15;right=7};
+                }
                 return owned;
             };
             onMediaLoaded=function(native,path){
@@ -283,10 +307,13 @@ namespace hongguo.app.navigation {
                     && (!job.automatic || retryCurrent({origin=job.origin;job=job}))
                     && (!job.season || seasonCurrent(job.season)) && (!job.resume || options.watch.valid(job.resume.lease))
                     && (!message.warm || canAdoptCache(job));
+                installingTitle=true;
                 var state=controller.openEpisode(job.id,,job.resume[["start"]],guard);
+                installingTitle=false;
                 if(!state.errorCode){
                     if(watchInput)options.watch.stop();watchInput=null;
-                    if(playingSeries[["id"]]!==job.playlist.id)clearSeasonHint();
+                    var changedSeries=playingSeries[["id"]]!==job.playlist.id;
+                    if(changedSeries)clearSeasonHint();
                     playerError=null;mediaEnded=false;playingSeries=job.playlist;playingLease=job.watchLease;
                     if(playingLease && options.watch.valid(playingLease)){
                         var ui=controller.getPlayerWindow();watchInput={lease=playingLease;generation=state.generation;dir=job.playlist;eid=job.id;path=ui.currentFile};nextSample=0;
@@ -296,11 +323,17 @@ namespace hongguo.app.navigation {
                     pendingNext,continuedGeneration=null,null;finishSeason();clearRetry();
                     lastPlaybackJob={action="play";id=job.id;title=job.title;episodeNumber=job.episodeNumber;
                         playlist=job.playlist;watchLease=job.watchLease;ownerId=job.origin.ownerId};
+                    syncTitle(true);
+                    // Ordinary selection already reads official notes; direct history and
+                    // continuous season playback don't open that page.
+                    if(changedSeries && (job.resume || job.season) && options.onPlaybackSummary && needsPlaybackSummary(job.playlist.id))
+                        options.onPlaybackSummary(job.playlist.id);
                 }
                 elseif(!closed && job.playEpoch===playEpoch){
                     // ui.loadFile can call onError synchronously before rejecting.
                     // That failure belongs to the candidate, not the preserved media.
                     playerError,mediaEnded=previousError,previousEnded;
+                    syncTitle();
                 }
                 staged,stagedWarm=null,null;
                 if(closed)return;
@@ -755,10 +788,24 @@ namespace hongguo.app.navigation {
             publishShelf=function(source,rows,appendRef){
                 if(closed)return null,"CONTROLLER_CLOSED";
                 if(source==="app.search")return null,"INVALID_ACTION";
-                return visible.publish(source,rows,appendRef);
+                var view,code=visible.publish(source,rows,appendRef);
+                if(view)syncTitle();
+                return view,code;
             };
             dropShelf=function(source){if(source!=="app.search")return visible.drop(source);return false;};
-            observeCardSummary=function(ref,id,data){if(closed)return null,"CONTROLLER_CLOSED";return visible.observeSummary(ref,id,data);};
+            observeCardSummary=function(ref,id,data){
+                if(closed)return null,"CONTROLLER_CLOSED";
+                var saved,code=visible.observeSummary(ref,id,data);
+                if(saved && playingSeries[["id"]]===id)syncTitle();
+                return saved,code;
+            };
+            needsPlaybackSummary=needsPlaybackSummary;
+            observePlaybackSummary=function(id,data){
+                if(!needsPlaybackSummary(id))return null,"SUPERSEDED";
+                var saved,code=visible.savePlaybackSummary(id,data);
+                if(saved)syncTitle();
+                return saved,code;
+            };
             hasCardSummary=visible.hasSummary;
             pollCardMetrics=visible.pollMetrics;
             getCardObservations=function(ref,id){if(closed)return null,"CONTROLLER_CLOSED";return visible.observations(ref,id);};

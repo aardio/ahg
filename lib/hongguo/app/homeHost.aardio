@@ -24,7 +24,8 @@ namespace hongguo.app.homeHost {
                 worker.run({action="contentCloseList";listId=id});lists[source]=null;
             };
             return {close=worker.close;run=function(job){
-                if(job.action==="summary")return worker.run({action="contentCardSummary";seriesId=job.id});
+                if(job.action==="summary" || job.action==="playbackSummary")
+                    return worker.run({action="contentCardSummary";seriesId=job.id});
                 if(job.action==="notes"){
                     // Local bind only. The website record supplies display text, never a playable catalog.
                     var bound,err=worker.run({action="contentBindDirectory";series=job.directory});
@@ -60,7 +61,7 @@ namespace hongguo.app.homeHost {
         for(_,s in sources)fresh(s);
         var change=function(g,phase,code){g.phase=phase;g.errorCode=code;revision++;};
         var notes={version=0},pendingNotes,notesSeq=0;
-        var summaryJob;
+        var summaryJob,pendingPlaybackSummary;
         var finishNotes=function(job,data,code){
             if(job.ticket!==notes.ticket)return;
             notes.data=data;notes.phase=data ? "ok" : "error";
@@ -68,7 +69,7 @@ namespace hongguo.app.homeHost {
             notes.version++;
         };
         var pump=function(){
-            if(closed || flight || initializing || (!#queue && !pendingNotes))return;
+            if(closed || flight || initializing || (!#queue && !pendingNotes && !pendingPlaybackSummary))return;
             var code=gate.check(key);
             if(pendingNotes){
                 var job=pendingNotes;pendingNotes=null;
@@ -76,7 +77,13 @@ namespace hongguo.app.homeHost {
                     serial++;job.jobId=serial;flight=job;input.send(job);return;
                 }
                 finishNotes(job,null,code:initError:"SUPERSEDED");
-                if(!#queue)return;
+            }
+            if(!#queue){
+                var sid=pendingPlaybackSummary;pendingPlaybackSummary=null;
+                if(sid && !code && ready && nav.needsPlaybackSummary(sid)){
+                    serial++;flight={action="playbackSummary";jobId=serial;id=sid};input.send(flight);
+                }
+                return;
             }
             if(code){
                 for(_,s in queue)change(shelves[s],"blocked",code);
@@ -119,6 +126,9 @@ namespace hongguo.app.homeHost {
                         summaryJob.phase=code ? "error" : "ok";
                         if(code)summaryJob.errorCode=policy.safeError(code);
                     }
+                    elseif(job.action==="playbackSummary"){
+                        if(!gate.check(key) && !m.errorCode && m.data)nav.observePlaybackSummary(job.id,m.data);
+                    }
                     elseif(job.epoch===epoch){
                         var g=shelves[job.source];var code=gate.check(key):m.errorCode;
                         if(job.action==="feed")g.completed=job.jobId;
@@ -147,7 +157,7 @@ namespace hongguo.app.homeHost {
         // No idle content timer competing with native playback after initialization or a batch.
         var interval;
         var arm=function(){if(!closed && !interval)interval=parent.setInterval(function(){
-            tick();if(closed || (!initializing && !flight && !pendingNotes && !#queue)){interval=null;return 0;}
+            tick();if(closed || (!initializing && !flight && !pendingNotes && !pendingPlaybackSummary && !#queue)){interval=null;return 0;}
         },45);};
         if(initializing)arm();
         var loading=function(){return flight[["action"]]==="shelf" || flight[["action"]]==="feed" || #queue>0;};
@@ -189,6 +199,11 @@ namespace hongguo.app.homeHost {
                 busy=loading();batchLoading=flight[["action"]]==="shelf" || #queue>0;shelves=..table.clone(shelves)};
         };
         return {
+            // One display-only lookup, deferred behind existing notes and list requests.
+            queuePlaybackSummary=function(sid){
+                if(closed || !handle || flight[["id"]]===sid || !nav.needsPlaybackSummary(sid))return;
+                pendingPlaybackSummary=sid;arm();
+            };
             // Explicit public summary, no shelf/notes queue and never a directory or playback operation.
             readSummary=function(id,ref){
                 if(closed)return {errorCode="CONTROLLER_CLOSED"};

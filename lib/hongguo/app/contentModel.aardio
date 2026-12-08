@@ -67,7 +67,13 @@ namespace hongguo.app.contentModel {
     };
     webSummary=function(v,sid){
         if(!m.id(sid) || v[["id"]]!==sid || !#text(v[["title"]],256))return null,"SERIES_MISMATCH";
-        return {id=sid;source="web.series";observedAt=..time.stamp();heatText=text(v.heatText,96);social=webSocial(v)};
+        var tags=[];
+        for(_,tag in v.tags){
+            tag=..string.trim(text(tag,24));
+            if(!#tag || ..table.find(tags,tag))continue;
+            ..table.push(tags,tag);if(#tags>=4)break;
+        }
+        return {id=sid;source="web.series";observedAt=..time.stamp();heatText=text(v.heatText,96);social=webSocial(v);tags=tags};
     };
     webSeries=function(v,sid){
         var out=card(v,"web.series");if(!out || out.id!==sid)return null,"SERIES_MISMATCH";
@@ -82,15 +88,14 @@ namespace hongguo.app.contentModel {
         if(v[["id"]]!==sid || v[["source"]]!=="web.series")return null,"SERIES_MISMATCH";
         var out,code=webSummary(v,sid);if(!out)return null,code;
         out.coverJpeg=..hongguo.app.catalogModel.publicCover(v.coverJpeg);
-        for(_,key in ["tags","statusTags"]){
-            if(!..table.isArray(v[key]))continue;
-            var tags=[],limit=(key==="tags") ? 4 : 2;
-            for(_,value in v[key]){
+        if(..table.isArray(v.statusTags)){
+            var tags=[];
+            for(_,value in v.statusTags){
                 var tag=..string.trim(text(value,24));
                 if(!#tag || ..table.find(tags,tag))continue;
-                ..table.push(tags,tag);if(#tags>=limit)break;
+                ..table.push(tags,tag);if(#tags>=2)break;
             }
-            if(#tags)out[key]=tags;
+            if(#tags)out.statusTags=tags;
         }
         out.description=text(v.description,4000);out.reviews=[];
         for(_,r in v.reviews){

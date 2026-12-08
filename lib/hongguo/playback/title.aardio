@@ -1,0 +1,54 @@
+// Display-only title fields for one series. The episode title itself remains unchanged.
+import hongguo.discovery.model;
+namespace hongguo.playback.title {
+    var model=..hongguo.discovery.model;
+    var compact=function(n){
+        if(n<10000)return tostring(n);
+        var scale,unit=10000,"万";
+        if(n>=99995000)scale,unit=100000000,"亿";
+        var digits=..string.format("%.1f",n/scale);
+        if(..string.right(digits,2)===".0")digits=..string.slice(digits,1,#digits-2,false);
+        return digits++unit;
+    };
+    var displayCount=function(n,text,tail){
+        n=model.count(n);
+        if(n!==null)return compact(n);
+        if(type(text)!=="string" || #text>48)return;
+        text=..string.trim(text);
+        if(#text<=#tail || ..string.slice(text,#text-#tail+1,-1,false)!==tail)return;
+        var value=..string.trim(..string.slice(text,1,#text-#tail,false));
+        value=..string.replaceLiteral(value,",","");
+        n=model.count(value);
+        if(n!==null)return compact(n);
+        var amount,unit=..string.match(value,"^(\d+<\.\d+>?)\s*([千万亿])$");
+        if(amount)return amount++unit;
+    };
+    var displayScore=function(n,text){
+        if(n===null && type(text)==="string" && #text<=24){
+            var digits=..string.match(..string.trim(text),"^(\d+<\.\d+>?)\s*分$");
+            if(digits)n=tonumber(digits);
+        }
+        if(type(n)==="number" && n>0 && n<=10)return tostring(n);
+    };
+    fields=function(sid,observations,previous){
+        var out={};
+        // The reader supplies the verified official summary first, then list fallbacks.
+        for(_,o in observations){
+            if(o.id!==sid || o.scope!=="series")continue;
+
+            out.favorites=out.favorites:displayCount(o.favorites,o.favoriteText,"收藏");
+            out.likes=out.likes:displayCount(o.likes,o.likeText,"点赞");
+            out.rating=out.rating:displayScore(o.rating,o.scoreText);
+        }
+        for(_,key in ["favorites","likes","rating"])if(!out[key])out[key]=previous[[key]];
+        return out;
+    };
+    caption=function(base,fields){
+        var suffix=[];
+        if(fields.favorites)..table.push(suffix,"⚐ "++fields.favorites);
+        if(fields.likes)..table.push(suffix,"♡ "++fields.likes);
+        if(fields.rating)..table.push(suffix,"☆ "++fields.rating);
+        if(!#suffix)return base;
+        return base++" | "++..string.join(suffix," ");
+    };
+}

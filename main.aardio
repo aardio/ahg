@@ -8,7 +8,7 @@ import hongguo.app.webSearch;
 import hongguo.app.watchHost;
 import hongguo.app.navigation;
 
-var mainForm = win.form(text="红果桌面客户端 v1.9";right=1160;bottom=780;bgcolor=0x140F0D);
+var mainForm = win.form(text="红果桌面客户端 v2.0";right=1160;bottom=780;bgcolor=0x140F0D);
 
 if(!_AARDIO_AUTOS_INVOKED){
 	var atom,hwnd = mainForm.atom("ahg1F2B616D6E874453BD475B4159819D92");
@@ -53,6 +53,7 @@ if(homeOptions.autoLoad===null)homeOptions.autoLoad=true;
 var home = hongguo.app.homeHost.create(mainForm,navigation,homeOptions);
 var search=hongguo.app.webSearch.create(navigation);
 navigationOptions.beginNextSeason=search.beginNextSeason;
+navigationOptions.onPlaybackSummary=home.queuePlaybackSummary;
 // Enrich only the selected, accepted directory; the episode grid never waits for website notes.
 navigationOptions.onDirectory=function(series,ref,jobId){
     var r=home.readNotes(series.id,ref,series,jobId);return r.accepted,r.errorCode;
