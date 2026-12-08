@@ -216,7 +216,9 @@ namespace hongguo.app.navigation {
         // Only the ACKed input, after its own file-loaded, may supply watch facts. Never use wall time.
         sampleWatch=function(force=false){
             var w=watchInput;if(closed || !w || !options.watch || playerError)return;
-            if(!options.watch.valid(w.lease)){watchInput=null;return;}
+            // A settings read can be temporarily blocked. Keep the original
+            // lease so a confirmed recovery can resume, never adopt a new one.
+            if(!options.watch.valid(w.lease))return;
             var ui=controller.getPlayerWindow(),native=ui[["player"]];
             if(!native || !w.path || loadedPath!==w.path || ui.currentFile!==w.path || controller.getPlaybackState().generation!==w.generation)return;
             if(native.getProperty("path","string")!==w.path)return;
@@ -315,7 +317,7 @@ namespace hongguo.app.navigation {
                     var changedSeries=playingSeries[["id"]]!==job.playlist.id;
                     if(changedSeries)clearSeasonHint();
                     playerError=null;mediaEnded=false;playingSeries=job.playlist;playingLease=job.watchLease;
-                    if(playingLease && options.watch.valid(playingLease)){
+                    if(playingLease){
                         var ui=controller.getPlayerWindow();watchInput={lease=playingLease;generation=state.generation;dir=job.playlist;eid=job.id;path=ui.currentFile};nextSample=0;
                     }
                     eofArmed=false;
@@ -502,7 +504,11 @@ namespace hongguo.app.navigation {
                 }
                 elseif(!busy && r.due!==null && ..time.tick()>=r.due)retryPlay(playFailure.jobId,true);
             }
-            if(!closed && watchInput && ..time.stamp()>=nextSample){nextSample=..time.stamp()+350;sampleWatch();}
+            if(!closed && (watchInput || options.watch[["pump"]]) && ..time.tick()>=nextSample){
+                nextSample=..time.tick()+350;
+                if(watchInput)sampleWatch();
+                if(options.watch[["pump"]])options.watch.pump();
+            }
             if(!closed && cache && ..time.stamp()>=nextCacheCheck){
                 var now=..time.stamp();nextCacheCheck=now+200;updateCache(now);
             }
@@ -573,7 +579,8 @@ namespace hongguo.app.navigation {
                 if(!plan || plan.kind!==action || plan.episode.id!==id)return {errorCode="CLIP_NOT_FOUND"};
             }
             elseif(action!=="select")return {errorCode="CLIP_NOT_FOUND"};
-            return requestEpisode(playingSeries,id,false,playingLease);
+            // This is an explicit selection, unlike automatic continuation.
+            return requestEpisode(playingSeries,id,false,watchLease());
         };
         syncPlayerPlaylist=function(ui){
             if(type(ui[["setPlaylist"]])!=="function" || type(ui[["setPlaylistState"]])!=="function")return;
