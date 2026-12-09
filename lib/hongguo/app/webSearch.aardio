@@ -1,6 +1,8 @@
 /*
-Search the ordinary public website in a separate WebView. No App identity, player,
-JS exports from the shell, API signatures or private search endpoints are used.
+Search the ordinary public website. Explicit search reads the site's own public
+paged result endpoint through the shared bounded HTTP transport (no App identity,
+player, cookies or signatures). Automatic related-season lookups still read a
+separate public WebView page.
 */
 
 import hongguo.app.catalogModel;
@@ -38,6 +40,19 @@ namespace hongguo.app.webSearch {
     return null; // loading or site changed: never present a timeout as an empty catalog
 })
 **/;
+    // Public paged search worker. Runs off the UI thread; the caller keeps the
+    // job id, page number and any append target so a late page cannot be merged.
+    var pageWorker=function(output,stop,q,page){
+        var ok,data=call(function(){
+            if(stop.len())return {errorCode="SUPERSEDED"};
+            import hongguo.discovery.web;
+            var client=hongguo.discovery.web.create();
+            var result,err=client.getSearch(q,page);
+            if(!result)return {errorCode=err:"SOURCE_UNAVAILABLE"};
+            return result;
+        },null);
+        if(!stop.len())output.send(ok ? data : {errorCode="SOURCE_UNAVAILABLE"});
+    };
     var worker=function(output,stop,url,js,profileDir){
         import win.ui;
         import web.view;
@@ -62,12 +77,18 @@ namespace hongguo.app.webSearch {
         if(!stop.len())output.send(ok ? data : {errorCode="WEB_SEARCH_VIEW_FAILED"});
         if(w && w.browser)w.closeAndWait();
     };
-    create=function(nav,profileDir,searchWorker){
+    create=function(nav,profileDir,searchWorker,searchPageWorker){
         if(!profileDir)profileDir=..io.appData("aar-hongguo/site-search");
         if(searchWorker===null)searchWorker=worker;
-        var flight,last,viewQuery;
+        if(searchPageWorker===null)searchPageWorker=pageWorker;
+        var flight,viewQuery;
         var serial=0,view={items=[]},closed=false,restricted=false;
         var detail,playback;
+        // Explicit search is its own paged lane: one public HTTP page per worker,
+        // the verified page number is the only cursor.
+        var search=null,searchFlight=null;
+        var searchRetryDelays={2000;4000;8000};
+        var searchTransient={NETWORK_ERROR=true;EMPTY_RESPONSE=true;SERVICE_TEMPORARY=true;SOURCE_UNAVAILABLE=true};
         var relatedRevision=1,collections={},order=[];
         var pending=lambda(r) r && !r.done;
         var matches=function(r,job){
@@ -253,20 +274,78 @@ namespace hongguo.app.webSearch {
             var target=pending(playback) ? playback : (pending(detail) ? detail : null);
             if(target && !flight && !launch(target.want.query,target))finish(target,"WEB_SEARCH_VIEW_FAILED");
         };
+        var dropSearchFlight=function(cancel){
+            var job=searchFlight;if(!job)return;
+            searchFlight=null;
+            if(cancel)job.stop.send(true);
+            ..raw.closeHandle(job.handle);
+        };
+        var launchSearch=function(){
+            if(!search || searchFlight)return false;
+            var page=search.page+1;
+            var out=..thread.channel(1),stop=..thread.channel(1);
+            var h=..thread.create(searchPageWorker,out,stop,search.query,page);
+            if(!h)return false;
+            searchFlight={out=out;stop=stop;handle=h;page=page;jobId=search.jobId;
+                query=search.query;deadline=..time.tick()+20000};
+            search.busy=true;
+            return true;
+        };
+        var settleSearch=function(){
+            var f=searchFlight;if(!f)return;
+            var m=f.out.receive(0);
+            if(!m && ..time.tick()<f.deadline)return;
+            var timedOut=!m;
+            dropSearchFlight(timedOut);
+            var job=search;
+            if(!job || job.jobId!==f.jobId)return; // a newer search owns the view now
+            var code=m && m.errorCode;
+            if(timedOut)code="SOURCE_UNAVAILABLE";
+            if(!code && !(..table.isArray(m.items)))code="INVALID_RESPONSE";
+            if(code){
+                job.error=code;job.busy=false;
+                if(searchTransient[code] && job.tries<#searchRetryDelays){
+                    job.tries++;
+                    job.due=..time.tick()+searchRetryDelays[job.tries];
+                }
+                else job.due=null;
+                return;
+            }
+            var append=job.page>0 ? view.listRef : null;
+            var v,err;
+            if(append)v,err=nav.publishShelf("web.search",m.items,append);
+            else v,err=nav.publishShelf("web.search",m.items);
+            if(!v){job.error=err:"INVALID_RESPONSE";job.busy=false;job.due=null;return;}
+            view=v;viewQuery=job.query;
+            job.page=f.page;job.totalPages=m.totalPages;
+            job.hasMore=m.hasMore===true && #job.items<500; // the visible list stops at 500 members
+            ..table.append(job.items,v.items);
+            job.revision++;
+            job.tries=0;job.due=null;job.error=null;job.busy=false;
+        };
         return {
             start=function(keyword){
                 if(closed)return {errorCode="CONTROLLER_CLOSED"};
                 var q=query(keyword);if(!q)return {errorCode="INVALID_QUERY"};
-                settle();if(restricted)return {errorCode="WEB_SEARCH_RESTRICTED"};
-                if(flight){
-                    if(!flight.lookup)return {errorCode="BUSY"};
-                    // An explicit search outranks both kinds of optional lookup.
-                    finish(detail,"SUPERSEDED");finish(playback,"SUPERSEDED");
-                    release(true);
-                }
-                if(!launch(q))return {errorCode="WEB_SEARCH_VIEW_FAILED"};
-                nav.dropShelf("web.search");view={items=[]};viewQuery,last=null,null;serial++;flight.id=serial;
+                settleSearch();dropSearchFlight(true);
+                // An explicit search outranks both kinds of optional lookup.
+                settle();finish(detail,"SUPERSEDED");finish(playback,"SUPERSEDED");release(true);
+                serial++;
+                search={query=q;jobId=serial;page=0;totalPages=0;hasMore=true;revision=0;
+                    tries=0;due=null;error=null;busy=false;items=[]};
+                nav.dropShelf("web.search");view={items=[]};viewQuery=null;
+                if(!launchSearch()){search=null;return {errorCode="SOURCE_UNAVAILABLE"};}
                 return {accepted=true;jobId=serial};
+            };
+            // Next page for the current receipt. A manual request clears the
+            // retry schedule so it also serves as "retry now".
+            more=function(){
+                if(closed)return {errorCode="CONTROLLER_CLOSED"};
+                if(!search)return {errorCode="NOT_READY"};
+                if(searchFlight)return {errorCode="BUSY"};
+                if(!search.hasMore && !search.error)return {errorCode="END_OF_LIST"};
+                search.tries=0;search.due=null;
+                return launchSearch() ? {accepted=true} : {errorCode="SOURCE_UNAVAILABLE"};
             };
             // Native only. Early lookup pins this playing season's evidence in
             // the bounded cache. Promotion at EOF rechecks the live cache and
@@ -298,10 +377,23 @@ namespace hongguo.app.webSearch {
             };
             project=function(s,seen,detailId,detailRef,relatedSeen){
                 if(closed)return;
+                settleSearch();
                 selectDetail(detailId,detailRef,s.halted);driveRelated();
-                s.searchListRef=view.listRef;s.searchResult=last;s.searchBusy=!!(flight && !flight.lookup);
-                // Results are immutable for this receipt; the page retains the cards it rendered.
-                if(seen===null || (last && !last.errorCode && seen!==last.jobId))s.items=view.items;
+                // Keep the first screen at least two website pages; later pages are
+                // requested by the reader's scroll or the load-more button.
+                if(search && !searchFlight){
+                    if(search.due){if(..time.tick()>=search.due)launchSearch();}
+                    elseif(!search.error && search.hasMore && search.page>0 && #search.items<20
+                        && search.page<..math.min(search.totalPages,3))launchSearch();
+                }
+                s.searchListRef=view.listRef;s.searchBusy=!!searchFlight;
+                s.searchResult= search ? {jobId=search.jobId;errorCode=search.error;listRef=view.listRef;
+                    revision=search.revision;page=search.page;totalPages=search.totalPages;hasMore=search.hasMore;
+                    busy=!!searchFlight;retryTries=search.tries;
+                    retryInMs=search.due ? ..math.max(0,search.due-..time.tick()) : 0;retrying=!!search.due} : null;
+                // The receipt is append-only, so resending the whole receipt is safe
+                // and repairs a page that missed one poll.
+                if(search && seen!==search.revision)s.searchItems=..table.slice(search.items);
                 if(relatedSeen!==relatedRevision){
                     var refs=[];
                     for(_,k in order){var ref=collections[k][["view"]][["listRef"]];if(ref)..table.push(refs,ref);}
@@ -310,7 +402,8 @@ namespace hongguo.app.webSearch {
                 }
             };
             close=function(){
-                closed=true;release(true);nav.dropShelf("web.search");
+                closed=true;release(true);dropSearchFlight(true);
+                nav.dropShelf("web.search");search=null;
                 for(_,entry in collections)if(entry.view)nav.dropRelated(entry.view.listRef);
                 detail,playback=null,null;collections={};order=[];
             };

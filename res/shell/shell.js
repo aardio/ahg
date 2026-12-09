@@ -144,12 +144,20 @@
   function copy(r,g,kind){const c=el('div','copy'),h=el('h3','',r.title),p=el('p','meta');h.title=r.title;c.append(h,p);
     return withSignals(c,()=>{
       const data=listCurrent(g)?signals(r,g.source):{};
-      const keys=kind==='board'?['likes','favorites','reviewCount','rating']:['heat','likes','favorites','reviewCount','rating'];
+      // Search rows follow the requested order: heat, score, favourites, likes.
+      const keys=kind==='board'?['likes','favorites','reviewCount','rating']
+        :kind==='search'?['heat','rating','favorites','likes']
+        :['heat','likes','favorites','reviewCount','rating'];
       const known=keys.map(k=>data[k]).filter(Boolean),homeCard=!['board','search'].includes(kind);
-      const picked=homeCard?known.slice(0,1):known,bits=[r.episodeCount>0?`${r.episodeCount}集`:'',...picked.map(x=>x.text)];
-      if(!known.length&&r.tags?.[0])bits.push(r.tags[0]);
+      const picked=homeCard?known.slice(0,1):known;
+      // Search rows always name the genre, even when every public figure is known.
+      const genre=kind==='search'?(r.tags||[]).slice(0,2).join(' · '):'';
+      const bits=[r.episodeCount>0?`${r.episodeCount}集`:'',...(genre?[genre]:[]),...picked.map(x=>x.text)];
+      if(!known.length&&r.tags?.[0]&&!genre)bits.push(r.tags[0]);
       const text=bits.filter(Boolean).join(' · ');if(p.textContent!==text)p.textContent=text;
-      p.hidden=!text;p.title=known.map(x=>x.title).join(' · ');p.classList.toggle('compact-meta',homeCard);
+      const fullTags=genre?(r.tags||[]).join(' · '):'';
+      p.hidden=!text;p.title=[...picked.map(x=>x.title),...(fullTags?[fullTags]:[])].filter(Boolean).join(' · ');
+      p.classList.toggle('compact-meta',homeCard);
     });}
   function choice(r,g,cls){const b=btn(null,cls,()=>push({name:'series',item:r,ref:g.listRef,source:g.source},b));b.dataset.id=r.id;b.dataset.key=`${cls}:${g.source}:${r.id}`;b.setAttribute('aria-label',`查看《${r.title}》`);return b;}
   function card(r,g,kind,i){
@@ -308,9 +316,9 @@
     if(g.phase!=='ok'||g.noNew||feedRequests.get(source)?.error||!feed?.foot.isConnected)return;
     if(feed.foot.getBoundingClientRect().top<=innerHeight+180)requestFeed(source);
   }
-  window.addEventListener('scroll',()=>{const down=scrollY>scrollMark;scrollMark=scrollY;if(down)nearFeedEnd();},{passive:true});
+  window.addEventListener('scroll',()=>{const down=scrollY>scrollMark;scrollMark=scrollY;if(down){nearFeedEnd();nearSearchEnd();}},{passive:true});
   window.addEventListener('wheel',e=>{
-    if(!e.ctrlKey&&!e.shiftKey&&!e.altKey&&!e.metaKey&&e.deltaY>Math.abs(e.deltaX))nearFeedEnd();
+    if(!e.ctrlKey&&!e.shiftKey&&!e.altKey&&!e.metaKey&&e.deltaY>Math.abs(e.deltaX)){nearFeedEnd();nearSearchEnd();}
   },{passive:true});
   function finishMetrics(p,code){
     if(metricFetch!==p)return;
@@ -325,28 +333,105 @@
     try{const ack=await window.readCardMetrics(id,p.ref);if(ack?.accepted){p.ticket=ack.ticket;settleMetrics();}else finishMetrics(p,ack?.cached?null:ack?.errorCode||'SOURCE_UNAVAILABLE');}
     catch{finishMetrics(p,'SOURCE_UNAVAILABLE');}refresh();
   }
-  function find(r){header(`“${r.q}”的搜索结果`,el('small','',r.result?`官网 · ${r.result.items.length} 部`:'官网搜索'));
-    if(!r.result?.items.length){empty(r.waiting?'正在搜索…':r.problem||'没有找到这部剧',r.waiting?'':r.result?'可以换一个更短的剧名。':'',r.waiting?null:'重新搜索',()=>{openSearch();query.select();});return;}
-    const box=el('div','results');for(const v of r.result.items){
-      const row=el('div','result-entry'),b=choice(v,r.result,'result'),c=copy(v,r.result,'search');
-      if(v.description)c.append(el('p','excerpt',v.description));b.append(cover(v,true),c);
-      const foot=el('div','result-stats'),status=el('span'),more=btn('看热度','link-btn card-metrics-btn',()=>readMetrics(r,v.id));
-      status.setAttribute('role','status');more.dataset.key=`card-metrics:${v.id}`;more.title='查看官网公开的热度、点赞、收藏和短评数';foot.append(more,status);
-      withSignals(foot,()=>{
-        const current=listCurrent(r.result),sample=cardMetrics.summaries?.[v.id],pending=metricFetch?.route===r&&metricFetch?.id===v.id,fail=r.metricErrors?.get(v.id);
-        const fetching=summaryJob?.phase==='pending'||!!metricFetch;
-        const showButton=current&&!sample&&!nav.halted;
-        const label=pending?'读取中…':fail?'重试':'看热度';
-        if(more.textContent!==label)more.textContent=label;
-        more.setAttribute('aria-label',label+`《${v.title}》的数据`);
-        more.setAttribute('aria-disabled',String(fetching||!home.ready||!!home.busy));
-        if(!showButton&&more===document.activeElement)b.focus({preventScroll:true});
-        more.hidden=!showButton;
-        const text=!current?'':sample&&!Object.keys(signals(v,r.result.source)).length?'暂无公开数据':fail&&!sample&&!nav.halted?(fail==='BUSY'?'请等当前读取完成。':'暂时无法读取数据。'):'';
-        if(status.textContent!==text)status.textContent=text;
-        foot.hidden=!showButton&&!text;
-      });row.append(b,foot);box.append(row);
-    }stage.append(box);}
+  function resultRow(r,v){
+    const row=el('div','result-entry'),b=choice(v,r.result,'result'),c=copy(v,r.result,'search');
+    if(v.description)c.append(el('p','excerpt',v.description));b.append(cover(v,true),c);
+    const foot=el('div','result-stats'),status=el('span'),more=btn('看热度','link-btn card-metrics-btn',()=>readMetrics(r,v.id));
+    status.setAttribute('role','status');more.dataset.key=`card-metrics:${v.id}`;more.title='查看官网公开的热度、点赞、收藏和短评数';foot.append(more,status);
+    withSignals(foot,()=>{
+      const current=listCurrent(r.result),sample=cardMetrics.summaries?.[v.id],pending=metricFetch?.route===r&&metricFetch?.id===v.id,fail=r.metricErrors?.get(v.id);
+      const fetching=summaryJob?.phase==='pending'||!!metricFetch;
+      // The paged receipt already publishes these figures; only ask when a row has none.
+      const showButton=current&&!sample&&!nav.halted&&!Object.keys(signals(v,r.result.source)).length;
+      const label=pending?'读取中…':fail?'重试':'看热度';
+      if(more.textContent!==label)more.textContent=label;
+      more.setAttribute('aria-label',label+`《${v.title}》的数据`);
+      more.setAttribute('aria-disabled',String(fetching||!home.ready||!!home.busy));
+      if(!showButton&&more===document.activeElement)b.focus({preventScroll:true});
+      more.hidden=!showButton;
+      const text=!current?'':sample&&!Object.keys(signals(v,r.result.source)).length?'暂无公开数据':fail&&!sample&&!nav.halted?(fail==='BUSY'?'请等当前读取完成。':'暂时无法读取数据。'):'';
+      if(status.textContent!==text)status.textContent=text;
+      foot.hidden=!showButton&&!text;
+    });row.append(b,foot);return row;
+  }
+  function searchMessage(r,title,help,button,fn){
+    const box=el('div','empty');box.append(el('h2','',title));
+    if(help)box.append(el('p','note',help));
+    if(button)box.append(btn(button,'secondary',fn));
+    const key=[title,help,button||''].join('|');
+    if(r.msgKey!==key){r.msgKey=key;r.msg.replaceChildren(box);}
+  }
+  function paintFindFoot(r){
+    const n=r.count||0,pending=!!r.busy,retry=!!r.retrying,failed=r.pageError&&!retry?explain(r.pageError):'';
+    let text='',label='加载更多',hidden=false,hint=false;
+    if(!r.result)hidden=true;
+    else if(pending)text=n?`已列出 ${n} 部 · 正在加载…`:'正在搜索…';
+    else if(retry)text=`已列出 ${n} 部 · ${explain(r.pageError)} ${Math.max(1,Math.ceil((r.retryInMs||0)/1000))} 秒后自动重试 ${r.retryTries}/3。`;
+    else if(failed)text=`已列出 ${n} 部 · ${failed}${r.retryTries>=3?' 已停止自动重试。':''}`;
+    else if(r.hasMore===false)text=n?`已列出 ${n} 部 · 已到底。`:'暂时没有剧目。';
+    else if(n)text=`已列出 ${n} 部`;
+    if(pending)label='正在加载…';
+    else if(retry)label='立即重试';
+    else if(failed)label='重试加载';
+    if(r.hasMore===false&&!failed)hidden=true;
+    hint=!hidden&&!pending&&!retry&&!failed&&n>0;
+    if(r.status.textContent!==text)r.status.textContent=text;
+    if(r.moreBtn.textContent!==label)r.moreBtn.textContent=label;
+    r.moreBtn.hidden=hidden;r.moreBtn.setAttribute('aria-disabled',String(pending||nav.halted));
+    r.hint.hidden=!hint;
+    r.foot.hidden=hidden&&!text;
+    r.headCount.textContent=n?`官网 · 已列出 ${n} 部`:'官网搜索';
+  }
+  function paintFind(r){
+    const items=r.result?.items||[];
+    const ref=r.result?.listRef||null;
+    if(r.renderedRef!==ref){r.renderedRef=ref;r.count=0;r.box.replaceChildren();}
+    r.box.hidden=!items.length;
+    for(let i=r.count;i<items.length;i++)r.box.append(resultRow(r,items[i]));
+    r.count=items.length;
+    if(!items.length){
+      const title=r.waiting?'正在搜索…':r.problem||'没有找到这部剧';
+      const retry=r.retrying?`${explain(r.pageError)} ${Math.max(1,Math.ceil((r.retryInMs||0)/1000))} 秒后自动重试 ${r.retryTries}/3。`:'';
+      const help=r.waiting?retry:'';
+      searchMessage(r,title,help||(r.result?'可以换一个更短的剧名。':''),r.waiting?null:'重新搜索',()=>{openSearch();query.select();});
+    }else if(r.msgKey!==null){r.msgKey=null;r.msg.replaceChildren();}
+    paintFindFoot(r);
+  }
+  function renderFindStage(r){
+    if(uiKey!==`find:${r.q}`){
+      uiKey=`find:${r.q}`;
+      stage.replaceChildren(btn('返回','backlink',back));
+      const head=el('div','page-head');r.headCount=el('small','','官网搜索');
+      head.append(el('h1','page-title',`“${r.q}”的搜索结果`),r.headCount);
+      r.msg=el('div','');r.box=el('div','results');
+      r.status=el('p','shelf-note');r.status.setAttribute('role','status');r.status.tabIndex=-1;
+      r.moreBtn=btn('加载更多','secondary',()=>loadMoreSearch(true));r.moreBtn.dataset.key='search-more';
+      r.hint=el('span','feed-hint');r.hint.append(watchIcon('wheel'),document.createTextNode('向下滚动鼠标滚轮也可加载更多'));
+      r.foot=el('div','feed-foot');r.foot.append(r.status,r.moreBtn,r.hint);
+      r.count=0;r.renderedRef=null;r.msgKey=null;
+      stage.append(head,r.msg,r.box,r.foot);
+    }
+    paintFind(r);
+  }
+  let searchLoading=false;
+  async function loadMoreSearch(manual){
+    const r=route();if(r.name!=='find'||!r.result||r.busy||searchLoading)return;
+    if(!manual&&(r.hasMore===false||r.retrying||r.autoBlocked))return;
+    if(manual)r.autoBlocked=false;
+    searchLoading=true;r.busy=true;r.retrying=false;r.retryInMs=0;renderStage(true);
+    try{const ack=await window.loadMoreSearch();
+      if(ack?.errorCode==='END_OF_LIST')r.hasMore=false;
+      else if(ack?.errorCode&&!['BUSY','WAITING'].includes(ack.errorCode))r.pageError=ack.errorCode;
+    }catch{}
+    finally{searchLoading=false;}
+    if(route()===r)renderStage(true);
+    refresh();
+  }
+  function nearSearchEnd(){
+    const r=route();if(r.name!=='find'||!r.result||!r.foot||!r.foot.isConnected)return;
+    if(r.hasMore===false||r.busy||r.retrying||r.autoBlocked||searchLoading)return;
+    if(r.foot.getBoundingClientRect().top<=innerHeight+180)loadMoreSearch(false);
+  }
   function currentRef(r){
     if(r.source==='local.history')return watch.ref;
     if(r.source==='web.related')return relatedRefs.includes(r.ref)?r.ref:null;
@@ -466,10 +551,10 @@
     return null;
   }
   function renderStage(force=false){const r=route();if(r.name==='home')return;if(['discover','ranks','app-ranks'].includes(r.name)){renderFeedStage(r);return;}
+    if(r.name==='find'){renderFindStage(r);return;}
     let sig=[r.name,nav.ready,nav.initializing,nav.halted,nav.retryStartup,!nav.ready&&nav.errorCode].join('/');
     let valid,d,art;
     if(r.name==='history')sig+=[watch.revision,!!canCatalog()].join('/');
-    if(r.name==='find')sig+=[r.q,r.result?.listRef,r.waiting,r.problem].join('/');
     if(r.name==='series'){
       const ref=currentRef(r);valid=r.ref===ref;d=detailData(r);art=detailArt(r,valid,d.reviewState?.data);
       sig+=JSON.stringify([r.ref,ref,r.jobId,r.notesId,r.problem,nav.seriesResult?.jobId,notes.version,
@@ -478,11 +563,42 @@
     if(!force && sig===uiKey)return;
     const keep=uiKey && stageFocusSelector(); // mount() clears uiKey and owns focus on an actual route change.
     uiKey=sig;stage.replaceChildren(btn('返回','backlink',back));
-    if(r.name==='find')find(r);else if(r.name==='series')detail(r,valid,d,art);else if(r.name==='history')historyPage();
+    if(r.name==='series')detail(r,valid,d,art);else if(r.name==='history')historyPage();
     if(keep){const n=stage.querySelector(keep);if(n&&!n.disabled){if(n.matches('h1'))n.tabIndex=-1;n.focus({preventScroll:true});}}
   }
-  function submit(q){push({name:'find',q,waiting:true},query);driveSearch();}
-  async function driveSearch(){const r=route();if(r.name!=='find'||!r.waiting||r.sent||nav.searchBusy||searchJob)return;
+  // Rebuild the receipt from the append-only native projection. Only items that
+  // appear here are rendered, so a failed page keeps the cards already listed.
+  function applySearchState(s){
+    const r=route(),res=s.searchResult;
+    if(r.name!=='find'||!res)return;
+    // Only the receipt this route asked for may paint it; a restored route keeps
+    // the rows it already holds and never adopts another query's page.
+    if(!r.jobId||res.jobId!==r.jobId)return;
+    if(res.revision!==r.revision){
+      const before=(r.result&&r.result.items.length)||0;
+      r.revision=res.revision;
+      if(res.listRef&&s.searchItems){
+        if(!r.result||r.result.listRef!==res.listRef)r.result={source:'web.search',listRef:res.listRef,items:[]};
+        r.result.items=s.searchItems;
+      }
+      if(res.revision){r.waiting=false;r.autoBlocked=false;}
+      // A batch that only repeats known titles does not keep scrolling by itself.
+      if(before>0&&r.result&&r.result.items.length===before)r.autoBlocked=true;
+      searchSeen=res.revision;
+    }
+    // A page that failed for good stays put until the reader asks again.
+    if(res.errorCode&&!res.retrying)r.autoBlocked=true;
+    r.page=res.page;r.totalPages=res.totalPages;r.hasMore=res.hasMore;r.busy=!!res.busy;
+    r.retrying=!!res.retrying;r.retryInMs=res.retryInMs||0;r.retryTries=res.retryTries||0;
+    r.pageError=res.errorCode||null;
+    if(res.errorCode&&!res.retrying&&!(r.result&&r.result.items.length)){r.problem=explain(res.errorCode);r.waiting=false;}
+    if(res.revision){r.problem=null;r.waiting=false;}
+    if(searchJob===r&&(res.revision||(res.errorCode&&!res.retrying)))searchJob=null;
+  }
+  function submit(q){searchJob=null;searchSeen=0;push({name:'find',q,waiting:true},query);driveSearch();}
+  async function driveSearch(){const r=route();
+    if(searchJob&&searchJob!==r)searchJob=null; // a job belongs to the route that asked for it
+    if(r.name!=='find'||!r.waiting||r.sent||nav.searchBusy||searchJob)return;
     r.sent=true;searchJob=r;
     try{const ack=await window.searchCatalog(r.q);
       if(ack?.errorCode==='BUSY'||ack?.errorCode==='INITIALIZING'){r.sent=false;searchJob=null;return;}
@@ -530,11 +646,11 @@
     if(s.watch&&!s.watch.unchanged)watch=s.watch;if(s.home&&!s.home.unchanged)home=s.home;if(s.notes&&!s.notes.unchanged)notes=s.notes;syncFeedRequests();
     const changedMetrics=s.cardMetrics&&!s.cardMetrics.unchanged;if(changedMetrics)cardMetrics=s.cardMetrics;summaryJob=s.summaryJob;settleMetrics();
     if(changedMetrics||before!==nav.searchListRef||halted!==nav.halted||homeReady!==home.ready||homeBusy!==home.busy||phase!==summaryJob?.phase)repaintSignals();driveDetail();
-    if(searchJob?.jobId && s.searchResult?.jobId===searchJob.jobId){const r=searchJob;if(s.searchResult.errorCode)r.problem=explain(s.searchResult.errorCode);else r.result={source:'web.search',listRef:s.searchListRef,items:s.items||[]};searchSeen=r.jobId;r.waiting=false;searchJob=null;}driveSearch();
+    applySearchState(s);driveSearch();
     const ec=s.ready?(s.errorCode||''):'';if(ec!==errorKey){errorKey=ec;if(ec)localMessage=explain(ec);}
     notices();renderHome();renderResume();renderStage();if(route().name==='series')renderRelated(route());
     const p=s.playback||{},pk=[p.active,p.hasPlayer,p.title,p.clipId,p.errorCode,p.ended].join('/');if(pk!==playerKey){playerKey=pk;playerBar.hidden=!p.active&&!p.errorCode&&!p.hasPlayer;playerBar.replaceChildren();if(!playerBar.hidden){playerBar.append(el('span','',p.errorCode?'播放暂不可用':p.active?(p.ended?'本集已结束：':'正在播放：')+(p.title||''):'播放器已打开'),btn('关闭播放器','link-btn',()=>action('closeEpisode')));}}
-    driveFeed();renderAccount(await window.getAccountState());
+    driveFeed();nearSearchEnd();renderAccount(await window.getAccountState());
   }catch{notice('无法连接本地客户端。');}finally{polling=false;}}
   window.addEventListener('beforeunload',()=>{alive=false;});mount(false);refresh();setInterval(refresh,350);
 })();

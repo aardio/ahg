@@ -75,14 +75,14 @@ namespace hongguo.app.visibleLists {
                     // A growing related collection keeps its own handle so an
                     // already selected member remains valid while new seasons arrive.
                     if(source==="web.related")slot=handles[appendRef];
-                    elseif(rankRoute(source) || source==="app.recommend" || source==="app.rank")slot=slots[source];
+                    elseif(rankRoute(source) || source==="web.search" || source==="app.recommend" || source==="app.rank")slot=slots[source];
                     if(slot[["source"]]!==source || slot.handle!==appendRef)return null,"LIST_NOT_FOUND";
                 }
                 else {
                     seq++;slot={handle=prefix++tostring(seq);members={};observations={};count=0;source=source};
                 }
                 var items=[],members=slot.members,observations=slot.observations,stamp=clock();
-                var paged=rankRoute(source) || source==="app.recommend" || source==="app.rank";
+                var paged=rankRoute(source) || source==="web.search" || source==="app.recommend" || source==="app.rank";
                 var limit=sections ? 16*64 : paged ? 500 : source==="web.related" ? 51 : 50;
                 for(i=1;..math.min(#rows,limit)){
                     if(slot.count>=limit)break;

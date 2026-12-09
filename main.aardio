@@ -8,7 +8,7 @@ import hongguo.app.webSearch;
 import hongguo.app.watchHost;
 import hongguo.app.navigation;
 
-var mainForm = win.form(text="红果桌面客户端 v2.1";right=1160;bottom=780;bgcolor=0x140F0D);
+var mainForm = win.form(text="红果桌面客户端 v2.2";right=1160;bottom=780;bgcolor=0x140F0D);
 
 if(!_AARDIO_AUTOS_INVOKED){
 	var atom,hwnd = mainForm.atom("ahg1F2B616D6E874453BD475B4159819D92");
@@ -104,6 +104,7 @@ var bridge={
         if(ack.accepted)home.discardSummary(); // the old search must not seed a late result into the new one
         return ack;
     };
+    loadMoreSearch=function(){ return search.more(); };
     readCardMetrics=function(id,listRef){ return home.readSummary(id,listRef); };
     getSeries=function(seriesId,listRef){
         if(type(listRef)!="string")return {errorCode="INVALID_SERIES_ID"};

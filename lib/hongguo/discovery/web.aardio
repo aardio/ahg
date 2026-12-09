@@ -68,6 +68,38 @@ namespace hongguo.discovery.web {
         var more=page<total;
         return {source=source;items=cards(c.rankList,source);hasMore=more;next=more ? {page=page+1} : null};
     };
+    // Same public search the website's own page calls; no App identity, cookies or signature.
+    var searchQuery=function(v){
+        if(type(v)!="string")return;
+        v=..string.trim(v);
+        if(#v<1 || #v>300)return;
+        for(i=1;#v){var b=v[i];if(b<32 || b==127)return;}
+        return v;
+    };
+    parseSearch=function(root,page){
+        if(type(root)!="table" || !..table.isArray(root[["searchList"]]))return null,"INVALID_RESPONSE";
+        if(root[["pageNum"]]!==page)return null,"INVALID_RESPONSE";
+        var total=m.count(root[["totalPages"]]);
+        if(total===null)return null,"INVALID_RESPONSE";
+        if(page>total && total>0)return null,"END_OF_LIST";
+        var items=[];
+        for(_,row in root.searchList){
+            var node=row[["video_data"]];
+            var c=m.card(node,"web.search");
+            if(!c)continue;
+            var hot=node[["hot_score_data"]];
+            if(type(hot)=="table")c.heatText=m.text(hot[["text"]]);
+            var rating=tonumber(node[["rating"]]);
+            if(rating && rating>0 && rating<=10)c.scoreText=..string.format("%.1f分",rating);
+            c.favoriteText=m.text(node[["favorite_text"]]);
+            c.likeText=m.text(node[["like_text"]]);
+            ..table.push(items,c);
+        }
+        // The page number is the only cursor; never follow a response-supplied URL.
+        var more=page<total;
+        return {source="web.search";items=m.unique(items);hasMore=more;page=page;totalPages=total;
+            next=more ? {page=page+1} : null};
+    };
     parseSeries=function(root,sid){
         var page=root[["loaderData"]][["detail_page"]];
         var detail=page[["seriesDetail"]];
@@ -93,11 +125,13 @@ namespace hongguo.discovery.web {
     create=function(options){
         if(options===null)options={};
         var send=options.transport:..hongguo.protocol.openCatalog.sendRequest,requests=0;
-        var get=function(path,parser,sid){
+        var get=function(path,parser,sid,accept){
             requests++;
-            var r,e=send({url="https://hongguoduanju.com"++path;method="GET";headers={
+            var headers={
                 ["User-Agent"]="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/130.0.0.0 Safari/537.36";
-                ["Accept-Encoding"]="identity";Accept="text/html"}});
+                ["Accept-Encoding"]="identity";Accept="text/html"};
+            if(type(accept)=="string" && #accept)headers.Accept=accept;
+            var r,e=send({url="https://hongguoduanju.com"++path;method="GET";headers=headers});
             var diag={networkRequests=1;httpStatus=r[["status"]];responseBytes=#r[["body"]]};
             if(!r)return null,e:"NETWORK_ERROR",diag;
             if(r.status==401 || r.status==403)return null,"AUTHENTICATION_REQUIRED",diag;
@@ -106,7 +140,15 @@ namespace hongguo.discovery.web {
             if(r.status>=500 && r.status<600)return null,"SERVICE_TEMPORARY",diag;
             if(r.status!=200)return null,"HTTP_ERROR",diag;
             if(!#r.body)return null,"EMPTY_RESPONSE",diag;
-            var root;root,e=parseRouterData(r.body);if(!root)return null,e,diag;
+            var root;
+            if(type(accept)=="string" && ..string.indexOf(accept,"json")){
+                // Public JSON endpoints are parsed strictly; no page execution or router extraction.
+                root,e=..JSON.strict.tryParse(r.body,{largeIntegers="string";maxBytes=4*1024*1024;maxDepth=96});
+                if(type(root)!="table")return null,"INVALID_RESPONSE",diag;
+            }
+            else {
+                root,e=parseRouterData(r.body);if(!root)return null,e,diag;
+            }
             var page;page,e=parser(root,sid);return page,e,diag;
         };
         return {
@@ -121,6 +163,16 @@ namespace hongguo.discovery.web {
                 if(!m.id(sid) || type(sid)!="string")return null,"INVALID_SERIES_ID",{networkRequests=0};
                 return get("/detail?series_id="++sid,parseSeries,sid);
             };
+            // Paged public search. Page size is the website's own (10); the caller
+            // keeps requesting verified page numbers until it has enough rows.
+            getSearch=function(keyword,page){
+                var q=searchQuery(keyword);
+                if(!q)return null,"INVALID_QUERY",{networkRequests=0};
+                if(!validPage(page))return null,"INVALID_OPTIONS",{networkRequests=0};
+                var path="/api/search/result?aid=8662&query="++..string.hex(q,"%");
+                if(page>1)path++="&page="++tostring(page);
+                return get(path,lambda(root) parseSearch(root,page),null,"application/json");
+            };
             getStats=function(){return {requests=requests;automaticRetries=0;usesIdentity=false};}
         };
     };
@@ -130,6 +182,7 @@ hongguo.discovery.web.create() = 创建官网公开内容客户端；构造不�
 !hg_web_discovery.getHome() = 官网首页轮播、分区、去重卡片；不等于 App 个性化推荐
 !hg_web_discovery.getHotRank(source,page) = 官网四类热播榜页；固定官网路由，按页面公布的页号翻页
 !hg_web_discovery.getSeries(seriesId) = 官网公开剧集卡片及展示指标，不返回预览目录充当全集
+!hg_web_discovery.getSearch(keyword,page) = 官网公开搜索的指定页；固定官网路由与页号，返回该页卡片及是否还有下一页
 !hg_web_discovery.getStats() = 请求统计
 hongguo.discovery.web.parseRouterData(html) = 仅解析内嵌严格 JSON，不执行网页 JavaScript
 end intellisense*****/
