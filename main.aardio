@@ -5,10 +5,11 @@ import wsock.tcp.simpleHttpServer;
 import hongguo.app.accountHost;
 import hongguo.app.homeHost;
 import hongguo.app.webSearch;
+import hongguo.app.picks;
 import hongguo.app.watchHost;
 import hongguo.app.navigation;
 
-var mainForm = win.form(text="红果桌面客户端 v2.4";right=1160;bottom=780;bgcolor=0x140F0D);
+var mainForm = win.form(text="红果桌面客户端 v2.5";right=1160;bottom=780;bgcolor=0x140F0D);
 
 if(!_AARDIO_AUTOS_INVOKED){
 	var atom,hwnd = mainForm.atom("ahg1F2B616D6E874453BD475B4159819D92");
@@ -52,6 +53,7 @@ var homeOptions = {};
 if(homeOptions.autoLoad===null)homeOptions.autoLoad=true;
 var home = hongguo.app.homeHost.create(mainForm,navigation,homeOptions);
 var search=hongguo.app.webSearch.create(navigation);
+var picks=hongguo.app.picks.create(navigation,$"/picks.json");
 navigationOptions.beginNextSeason=search.beginNextSeason;
 navigationOptions.onPlaybackSummary=home.queuePlaybackSummary;
 // Enrich only the selected, accepted directory; the episode grid never waits for website notes.
@@ -66,7 +68,7 @@ var shutdown=function(){
     // before any WebView/network/native shutdown can delay the UI thread.
     call(watch.destroy,watch);
     hongguo.app.requestGate.close(navigation.getContentGate());
-    call(search.close,search);call(home.destroy,home);
+    call(picks.close,picks);call(search.close,search);call(home.destroy,home);
     call(navigation.destroy,navigation);call(account.destroy,account);
 };
 mainForm.onClose=function(){
@@ -124,10 +126,11 @@ var bridge={
     resumeWatch=function(ref,sid,eid){return navigation.resumeWatch(ref,sid,eid);};
     clearWatchHistory=function(ref,revision){return watch.clear(ref,revision);};
     setWatchRecording=function(enabled){return watch.setRecording(enabled);};
-    getNavigationState=function(homeRevision,notesVersion,watchRevision,cardRevision,detailJobId,seriesSeen,searchSeen,detailId,detailRef,relatedSeen){
+    getNavigationState=function(homeRevision,notesVersion,watchRevision,cardRevision,detailJobId,seriesSeen,searchSeen,detailId,detailRef,relatedSeen,picksActive,picksSeen,picksRefresh,picksPriority){
         navigation.setDetailVisit(detailJobId);
         var s=navigation.snapshot(seriesSeen,true);s.home=home.poll(homeRevision);s.notes=home.pollNotes(notesVersion);s.watch=watch.poll(watchRevision);
         search.project(s,searchSeen,detailId,detailRef,relatedSeen);
+        s.picks=picks.poll(picksActive===true,picksSeen,picksRefresh===true,picksPriority);
         s.cardMetrics=navigation.pollCardMetrics(cardRevision);s.summaryJob=home.pollSummaryJob();return s;
     };
     retryStartup=function(){ return navigation.retryStartup(); };

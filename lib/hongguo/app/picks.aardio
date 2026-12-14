@@ -1,0 +1,200 @@
+// Editorial data is text only. Artwork, figures and season links come from public cards.
+import JSON.strict;
+import fsys.atomicFile;
+import hongguo.app.webSearch;
+import hongguo.app.catalogModel;
+import hongguo.discovery.relatedSeries;
+namespace hongguo.app.picks {
+    var related=..hongguo.discovery.relatedSeries,catalog=..hongguo.app.catalogModel;
+    var validText=lambda(s,n) type(s)=="string" && #s && ..string.len(s)<=n
+        && !..string.find(s,"\c") && ..string.trim(s)===s;
+    parse=function(raw){
+        if(type(raw)!="string" || #raw>131072)return;
+        var doc=..JSON.strict.tryParse(raw,{maxBytes=131072;maxDepth=8});
+        if(doc[["version"]]!==1 || !validText(doc.updatedAt,10) || !..string.match(doc.updatedAt,"^\d{4}-\d\d-\d\d$"))return;
+        if(!..table.isArray(doc.items) || !#doc.items || ..table.len(doc.items)>50)return;
+        var seen={};
+        for(i=1;..table.len(doc.items)){
+            var v=doc.items[i],id=v[["seriesId"]];
+            if(!catalog.validId(id) || !validText(v.title,80) || !validText(v.review,300))return;
+            var a=related.parse(v.title);
+            if(!a || !catalog.query(a.query) || a.query==="." || a.query===".." || (a.season && a.season!=1) || seen[id] || seen[a.key])return;
+            seen[id]=true;seen[a.key]=true;
+            if(v.alternateTitles!==null){
+                if(!..table.isArray(v.alternateTitles) || ..table.len(v.alternateTitles)>8)return;
+                for(j=1;..table.len(v.alternateTitles)){
+                    var name=v.alternateTitles[j];if(!validText(name,80))return;
+                    var alias=related.parse(name);if(!alias || !alias.season || alias.season<2)return;
+                }
+            }
+        }
+        return doc;
+    };
+    var download=function(out){
+        import web.rest.github;
+        var text=web.rest.github.getContent("aardio","ahg","picks.json","main");
+        if(type(text)!="string" || #text>131072)text="";
+        out.send({text=text});
+    };
+    var seed=function(v){
+        var a=related.parse(v.title),aliases={};
+        for(_,name in v.alternateTitles)aliases[name]=related.parse(name).season;
+        return {entry=v;analysis=a;aliases=aliases;first={id=v.seriesId;title=v.title};seasons={};page=0;tried={};probes=0};
+    };
+    // A numbered first title defines the edition (e.g. 持械入宋： vs 持械入宋).
+    // Never infer a link from the season number alone or mix in an unnumbered remake.
+    var merge=function(c,rows){
+        var a=c.analysis,added=0;
+        for(_,v in rows){
+            if(!catalog.validId(v[["id"]]) || type(v.title)!="string")continue;
+            if(v.id===c.first.id){
+                if(v.title===c.entry.title){c.first=v;c.found=true;}
+                continue;
+            }
+            var m=related.parse(v.title),n=c.aliases[v.title];
+            if(!n && m && m.key===a.key && (!a.season || m.joiner===a.joiner))n=m.season;
+            if(!n || n<2)continue;
+            var old=c.seasons[n];
+            if(old===null){c.seasons[n]=v;added++;}
+            elseif(old && old.id!==v.id)c.seasons[n]=false;
+        }
+        return added;
+    };
+    var plan=function(c){
+        if(c.more || !c.page)return c.analysis.query,c.page+1;
+        if(!c.found && !c.tried[c.entry.title])return c.entry.title,1,true;
+        if(c.probes>=3)return;
+        var rows=[];for(n,v in c.seasons)if(v)..table.push(rows,v);
+        if(!#rows)return;
+        var t=related.probe(c.first,rows,true,lambda(q,n) !c.tried[q] && c.seasons[n]===null);
+        if(t)return t.query,1,true;
+    };
+    create=function(nav,bundled,options){
+        var cfg=options:{},clock=cfg.clock:..time.stamp;
+        var revision=0,cards=[],ref,manifest,checked=0,loadedAt=0,fetch,flight,offline=false,restricted=false;
+        var cache=cfg.cache:..io.appData("aar-hongguo/picks-v1.json");
+        var profile=cfg.profile:..io.appData("aar-hongguo/site-search");
+        var cancel=function(){
+            if(!flight)return;
+            flight.stop.send(true);..raw.closeHandle(flight.handle);flight=null;
+        };
+        var reset=function(doc){
+            cancel();var prior={};
+            // Preserve the last complete card through a refresh or a temporary outage.
+            for(_,c in cards){
+                if(c.previous)prior[c.first.id]=c.previous;
+                elseif(c.found)prior[c.first.id]={first=c.first;seasons=c.seasons};
+            }
+            cards=[];loadedAt=clock();
+            for(_,v in doc.items){
+                var c=seed(v),old=prior[v.seriesId];
+                if(old && old.first.title===v.title)c.previous=old;
+                ..table.push(cards,c);
+            }
+            revision++;
+        };
+        var install=function(doc){
+            var same=manifest && ..JSON.stringify(doc.items)===..JSON.stringify(manifest.items);
+            manifest=doc;
+            if(!same){ref=null;reset(doc);}
+        };
+        var init=function(){
+            var base=assert(parse(bundled),"Invalid picks.json");
+            var saved=..string.load(cache),doc;
+            if(saved && #saved<150000)doc=parse(saved);
+            if(doc && doc.updatedAt>=base.updatedAt){
+                if(type(doc.checked)=="number" && doc.checked<=clock())checked=doc.checked;
+                install(doc);
+            }
+            else install(base);
+        };
+        var sync=function(force){
+            if(fetch){
+                var res=fetch.out.receive(0);
+                if(!res && ..time.tick()<fetch.deadline)return;
+                ..raw.closeHandle(fetch.handle);fetch=null;
+                var doc=parse(res[["text"]]);offline=!doc || doc.updatedAt<manifest.updatedAt;
+                if(!offline){
+                    doc.checked=checked;install(doc);
+                    var written=..fsys.atomicFile.write(cache,..JSON.stringify(doc));
+                    if(written.pending)written.pending.close();
+                }
+                revision++;
+            }
+            if(force || !checked || clock()-checked>=86400000){
+                checked=clock();var out=..thread.channel(1),h=..thread.create(cfg.download:download,out);
+                if(h)fetch={out=out;handle=h;deadline=..time.tick()+20000};
+                else offline=true;
+                revision++;
+            }
+        };
+        var drive=function(priority){
+            if(flight){
+                var f=flight,m=f.out.receive(0);
+                if(!m && ..time.tick()<f.deadline)return;
+                cancel();var c=f.card,err=m[["errorCode"]];revision++;
+                if(err || !..table.isArray(m[["items"]])){
+                    c.failed=true;c.done=true;
+                    if(err==="WEB_SEARCH_RESTRICTED" || err==="RATE_LIMITED")restricted=true;
+                }
+                else {
+                    var added=merge(c,m.items);c.tried[f.query]=true;
+                    if(f.probe)c.probes++;
+                    else {
+                        c.page=f.page;
+                        c.more=m.hasMore && f.page<4 && (added>=5 || (!c.found && f.page==1));
+                    }
+                    if(!plan(c)){
+                        c.done=true;
+                        if(c.found)c.previous=null;
+                    }
+                }
+            }
+            if(restricted)return;
+            // One page in flight. Give every card its first page before probing gaps.
+            var next;
+            for(_,c in cards){
+                if(c.done)continue;
+                if(c.first.id===priority){next=c;break;}
+                if(!next || c.page<next.page)next=c;
+            }
+            if(!next)return;
+            var q,page,probe=plan(next);
+            flight=..hongguo.app.webSearch.openPage(q,page,profile,cfg.pageWorker);
+            if(flight){flight.card=next;flight.probe=probe;}
+            else {next.done=true;next.failed=true;revision++;}
+        };
+        var project=function(){
+            var rows=[],items=[],byId={};
+            for(_,c in cards)..table.push(rows,(c.previous:c).first);
+            for(_,c in cards){
+                var list=[],order=[],seasons=(c.previous:c).seasons;
+                for(n,v in seasons)if(v)..table.push(order,n);
+                ..table.sort(order,lambda(n) owner<n);
+                for(_,n in order){
+                    if(#rows>=500)break;
+                    var v=seasons[n];..table.push(rows,v);..table.push(list,{id=v.id;season=n});
+                }
+                ..table.push(items,{name=c.analysis.baseTitle;review=c.entry.review;id=c.first.id;seasons=list;
+                    pending=!restricted && !c.done;failed=c.failed || (c.done && !c.found)});
+            }
+            var view=nav.publishShelf("web.picks",rows,ref);if(!view)return;
+            ref=view.listRef;
+            for(_,v in view.items)byId[v.id]=v;
+            return {revision=revision;listRef=ref;items=items;byId=byId;syncing=!!fetch;offline=offline;restricted=restricted};
+        };
+        return {
+            poll=function(active,seen,force,priority){
+                if(!active){cancel();return;}
+                if(!manifest)init();
+                if(force || clock()-loadedAt>=3600000)reset(manifest);
+                sync(force);drive(priority);
+                if(seen!==revision)return project();
+            };
+            close=function(){
+                cancel();if(fetch)..raw.closeHandle(fetch.handle);
+                nav.dropShelf("web.picks");
+            };
+        };
+    };
+}

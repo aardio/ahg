@@ -9,6 +9,7 @@ import hongguo.discovery.web;
 import crypt.random;
 namespace hongguo.app.visibleLists {
     var sources={ ["web.search"]=true;["web.related"]=true;["app.search"]=true;["web.rank"]=true;["web.home"]=true;["app.rank"]=true;["app.recommend"]=true };
+    sources["web.picks"]=true;
     var valid=..hongguo.app.catalogModel.validId, model=..hongguo.discovery.model;
     var rankRoute=..hongguo.discovery.web.rankRoute;
     var text=function(v,max){if(type(v)=="string")return ..string.left(v,max,true);return "";};
@@ -74,16 +75,22 @@ namespace hongguo.app.visibleLists {
                 if(appendRef!==null){
                     // A growing related collection keeps its own handle so an
                     // already selected member remains valid while new seasons arrive.
-                    if(source==="web.related")slot=handles[appendRef];
+                    if(source==="web.picks")slot=slots[source];
+                    elseif(source==="web.related")slot=handles[appendRef];
                     elseif(rankRoute(source) || source==="web.search" || source==="app.recommend" || source==="app.rank")slot=slots[source];
                     if(slot[["source"]]!==source || slot.handle!==appendRef)return null,"LIST_NOT_FOUND";
                 }
                 else {
                     seq++;slot={handle=prefix++tostring(seq);members={};observations={};count=0;source=source};
                 }
+                // Picks refresh the full snapshot under a stable handle as cards fill in.
+                // A new editorial list receives a new handle. Never union stale seasons.
+                if(source==="web.picks" && appendRef){
+                    slot={handle=appendRef;members={};observations={};count=0;source=source};
+                }
                 var items=[],members=slot.members,observations=slot.observations,stamp=clock();
                 var paged=rankRoute(source) || source==="web.search" || source==="app.recommend" || source==="app.rank";
-                var limit=sections ? 16*64 : paged ? 500 : source==="web.related" ? 51 : 50;
+                var limit=sections ? 16*64 : (paged || source==="web.picks") ? 500 : source==="web.related" ? 51 : 50;
                 for(i=1;..math.min(#rows,limit)){
                     if(slot.count>=limit)break;
                     var row=rows[i],sid=row[["id"]];if(!valid(sid) || members[sid])continue;
@@ -109,7 +116,7 @@ namespace hongguo.app.visibleLists {
                     }
                     members[sid]=item.title;slot.count++;..table.push(items,item);
                 }
-                if(appendRef===null){
+                if(appendRef===null || source==="web.picks"){
                     // The related-search cache owns each handle and retires it on eviction.
                     if(source!=="web.related"){drop(source);slots[source]=slot;}
                     slot.observedAt=stamp;handles[slot.handle]=slot;

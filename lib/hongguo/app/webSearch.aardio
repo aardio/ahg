@@ -122,6 +122,15 @@ namespace hongguo.app.webSearch {
         if(!stop.len())output.send(ok ? data : {errorCode="WEB_SEARCH_VIEW_FAILED"});
         if(w && w.browser)w.closeAndWait();
     };
+    // Native-only: share the verified public page reader, not the search receipt.
+    openPage=function(q,page,profileDir,pageWorker){
+        if(!query(q))return;
+        var out=..thread.channel(1),stop=..thread.channel(1),h;
+        if(pageWorker)h=..thread.create(pageWorker,out,stop,q,page);
+        else h=..thread.create(worker,out,stop,pageUrl(q,page),pageScript(q,page),profileDir,q,page);
+        if(!h)return;
+        return {out=out;stop=stop;handle=h;page=page;query=q;deadline=..time.tick()+20000};
+    };
     create=function(nav,profileDir,searchWorker,searchPageWorker){
         if(!profileDir)profileDir=..io.appData("aar-hongguo/site-search");
         if(searchWorker===null)searchWorker=worker;
@@ -327,13 +336,9 @@ namespace hongguo.app.webSearch {
         var launchSearch=function(){
             if(!search || searchFlight)return false;
             var page=search.page+1;
-            var out=..thread.channel(1),stop=..thread.channel(1);
-            var q=search.query,h;
-            if(searchPageWorker)h=..thread.create(searchPageWorker,out,stop,q,page);
-            else h=..thread.create(worker,out,stop,pageUrl(q,page),pageScript(q,page),profileDir,q,page);
-            if(!h)return false;
-            searchFlight={out=out;stop=stop;handle=h;page=page;jobId=search.jobId;
-                query=search.query;deadline=..time.tick()+20000};
+            searchFlight=openPage(search.query,page,profileDir,searchPageWorker);
+            if(!searchFlight)return false;
+            searchFlight.jobId=search.jobId;
             search.busy=true;
             return true;
         };

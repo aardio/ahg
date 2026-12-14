@@ -188,13 +188,13 @@
   function mount(restoring){const r=route();localMessage='';notices();$('.mast').classList.remove('search-open');homePage.hidden=r.name!=='home';stage.hidden=!homePage.hidden;document.body.dataset.page=r.name;
     for(const a of document.querySelectorAll('.routes a')){const on=a.hash==='#'+r.name;a.classList.toggle('here',on);if(on)a.setAttribute('aria-current','page');else a.removeAttribute('aria-current');}
     if(r.name==='series')r.restored=restoring;
-    if(r.name==='home'||r.name==='history')refresh();
+    if(r.name==='home'||r.name==='history'||r.name==='picks')refresh();
     query.value=r.name==='find'?r.q:r.draft||'';uiKey='';syncFeedRequests();renderHome();renderStage();driveDetail();
-    if(r.name!=='series')document.title=({home:'首页',ranks:'榜单','app-ranks':'APP 榜单',discover:'发现',history:'观看历史',find:'搜索结果'})[r.name]+' · 红果短剧';
+    if(r.name!=='series')document.title=({home:'首页',ranks:'榜单','app-ranks':'APP 榜单',discover:'发现',picks:'精选',history:'观看历史',find:'搜索结果'})[r.name]+' · 红果短剧';
     const root=r.name==='home'?homePage:stage;let focus=restoring&&r.focus?.isConnected&&r.focus.getClientRects().length?r.focus:null;if(!focus && restoring && r.key)focus=[...root.querySelectorAll('[data-key]')].find(n=>n.dataset.key===r.key && n.getClientRects().length);
     const anchor=focus&&r.cardTop!=null?scrollY+focus.getBoundingClientRect().top-r.cardTop:null;
     if(!focus)focus=root.querySelector('h1');if(focus){if(focus.tagName==='H1')focus.tabIndex=-1;focus.focus({preventScroll:true});}scrollTo(0,restoring?(anchor??r.y??0):0);scrollMark=scrollY;driveFeed();}
-  function push(r,trigger){if(route().name===r.name && ['home','history','ranks','app-ranks','discover'].includes(r.name)){scrollTo(0,0);return;}remember(trigger);stack.push(r);if(stack.length>32)stack.splice(1,1);mount(false);}
+  function push(r,trigger){if(route().name===r.name && ['home','history','ranks','app-ranks','discover','picks'].includes(r.name)){scrollTo(0,0);return;}remember(trigger);stack.push(r);if(stack.length>32)stack.splice(1,1);mount(false);}
   function back(){if(stack.length<2)return;stack.pop();mount(true);}
   function header(title,extra){const head=el('div','page-head');head.append(el('h1','page-title',title));if(extra)head.append(extra);stage.append(head);}
   function empty(title,help,button,fn){const box=el('div','empty');box.append(el('h2','',title));if(help)box.append(el('p','note',help));if(button)box.append(btn(button,'secondary',fn));stage.append(box);}
@@ -432,7 +432,66 @@
     if(r.hasMore===false||r.busy||r.retrying||r.autoBlocked||searchLoading)return;
     if(r.foot.getBoundingClientRect().top<=innerHeight+180)loadMoreSearch(false);
   }
+  let picks=null;
+  function pickCard(r,entry){
+    const v=picks.byId[entry.id],g={source:'web.picks',listRef:picks.listRef};
+    const card=el('article','pick'),open=choice(v,g,'pick-main');
+    open.setAttribute('aria-label',`查看《${entry.name}》首部详情`);
+    const info=el('div','pick-info'),tags=[...(v.tags||[]).slice(0,3)];
+    if(v.episodeCount)tags.unshift(`${v.episodeCount} 集`);
+    info.append(el('h2','',entry.name),el('p','pick-tags',tags.join(' · ')));
+    const facts=el('div','pick-facts'),stats=signals(v,g.source);
+    facts.title='首部数据 · 红果官网';
+    for(const k of ['rating','heat','favorites','likes']){
+      if(stats[k])facts.append(el('span',k,stats[k].text));
+    }
+    info.append(facts);
+    const review=el('p','pick-review');review.append(el('b','','✦ AI 点评'),entry.review);
+    open.append(cover(v,true),info,review);card.append(open);
+    const foot=el('div','pick-foot');card.append(foot);
+    if(entry.seasons.length){
+      const list=el('div','related-grid pick-seasons');list.id=`pick-${v.id}`;
+      const toggle=btn(`查看合集 · ${entry.seasons.length+1} 部`,'link-btn pick-toggle',()=>{
+        list.hidden=!list.hidden;toggle.setAttribute('aria-expanded',String(!list.hidden));
+        if(list.hidden)r.expanded.delete(v.id);else r.expanded.add(v.id);
+        r.priority=list.hidden?'':v.id;
+      });
+      list.hidden=!r.expanded.has(v.id);toggle.dataset.key=`pick-toggle:${v.id}`;
+      toggle.setAttribute('aria-expanded',String(!list.hidden));toggle.setAttribute('aria-controls',list.id);
+      for(const part of [{id:v.id,season:1},...entry.seasons]){
+        const item=picks.byId[part.id],b=choice(item,g,'related-card');
+        b.title=item.title;b.textContent=`第 ${part.season} 部`;list.append(b);
+      }
+      foot.append(toggle);card.append(list);
+    }
+    if(entry.pending)foot.append(el('span','',entry.seasons.length?'正在补查合集…':'正在读取资料…'));
+    else if(entry.failed||picks.restricted)foot.append(el('span','','部分资料暂不可用'));
+    return card;
+  }
+  function picksPage(r){
+    r.expanded??=new Set();
+    let reload=$('#refresh-picks');
+    if(!reload){
+      reload=btn('刷新','link-btn',()=>{r.reload=true;refresh();});
+      reload.id=reload.dataset.key='refresh-picks';header('AI 精选',reload);
+      const intro=el('div','pick-intro','不追逐一时的热度，只推荐真正值得一看的好剧。');
+      intro.append(el('span'));stage.append(intro,el('div','pick-list'));
+    }
+    reload.disabled=!!picks?.syncing;reload.textContent=reload.disabled?'检查中…':'刷新';
+    $('.pick-intro span').textContent=picks?.offline?'清单未能更新，已显示本地版本':'';
+    if(!picks)return;
+    // Leave unchanged posters and controls mounted as other collections arrive.
+    const list=$('.pick-list');
+    picks.items.forEach((entry,i)=>{
+      const old=list.children[i],key=JSON.stringify([picks.listRef,picks.restricted,entry,picks.byId[entry.id]]);
+      if(old?.pickKey===key)return;
+      const card=pickCard(r,entry);card.pickKey=key;
+      if(old)old.replaceWith(card);else list.append(card);
+    });
+    while(list.childElementCount>picks.items.length)list.lastChild.remove();
+  }
   function currentRef(r){
+    if(r.source==='web.picks')return picks?.listRef;
     if(r.source==='local.history')return watch.ref;
     if(r.source==='web.related')return relatedRefs.includes(r.ref)?r.ref:null;
     return r.source==='web.search'?nav.searchListRef:shelf(r.source).listRef;
@@ -580,6 +639,7 @@
     let sig=[r.name,nav.ready,nav.initializing,nav.halted,nav.retryStartup,!nav.ready&&nav.errorCode].join('/');
     let valid,d,art;
     if(r.name==='history')sig+=[watch.revision,!!canCatalog()].join('/');
+    if(r.name==='picks')sig='picks/'+(picks?.revision||0);
     if(r.name==='series'){
       const ref=currentRef(r);valid=r.ref===ref;d=detailData(r);art=detailArt(r,valid,d.reviewState?.data);
       sig+=JSON.stringify([r.ref,ref,r.jobId,r.notesId,r.problem,nav.seriesResult?.jobId,notes.version,
@@ -587,8 +647,9 @@
     }
     if(!force && sig===uiKey)return;
     const keep=uiKey && stageFocusSelector(); // mount() clears uiKey and owns focus on an actual route change.
-    uiKey=sig;stage.replaceChildren(btn('返回','backlink',back));
-    if(r.name==='series')detail(r,valid,d,art);else if(r.name==='history')historyPage();
+    if(!uiKey||r.name!=='picks')stage.replaceChildren(btn('返回','backlink',back));
+    uiKey=sig;
+    if(r.name==='series')detail(r,valid,d,art);else if(r.name==='history')historyPage();else if(r.name==='picks')picksPage(r);
     if(keep){const n=stage.querySelector(keep);if(n&&!n.disabled){if(n.matches('h1'))n.tabIndex=-1;n.focus({preventScroll:true});}}
   }
   // Rebuild the receipt from the append-only native projection. Only items that
@@ -631,7 +692,7 @@
     }catch{r.problem='无法连接本地客户端。';}if(r.problem){r.waiting=false;searchJob=null;}renderStage();refresh();}
   function openSearch(){if(matchMedia('(max-width:700px)').matches)$('.mast').classList.add('search-open');query.focus();}
   $('.search').onsubmit=e=>{e.preventDefault();if(matchMedia('(max-width:700px)').matches&&!$('.mast').classList.contains('search-open')){openSearch();return;}const q=query.value.trim();if(q)submit(q);else openSearch();};$('.search-dismiss').onclick=()=>{$('.mast').classList.remove('search-open');$('.search button').focus();};
-  document.addEventListener('click',e=>{const a=e.target.closest('a[href^="#"]');if(!a)return;e.preventDefault();const name=a.hash.slice(1);if(['home','ranks','app-ranks','discover','history'].includes(name))push({name,category:a.dataset.key==='home-ranks'?hotSource:null},a);});
+  document.addEventListener('click',e=>{const a=e.target.closest('a[href^="#"]');if(!a)return;e.preventDefault();const name=a.hash.slice(1);if(['home','ranks','app-ranks','discover','picks','history'].includes(name))push({name,category:a.dataset.key==='home-ranks'?hotSource:null},a);});
   document.addEventListener('keydown',e=>{
     if(e.defaultPrevented||e.isComposing||e.keyCode===229||e.ctrlKey||e.metaKey||e.shiftKey)return;
     const esc=e.key==='Escape'&&!e.altKey,altBack=e.key==='ArrowLeft'&&e.altKey;
@@ -659,9 +720,13 @@
   async function refresh(){if(polling||!alive)return;polling=true;try{
     const before=nav.searchListRef,halted=nav.halted,homeReady=home.ready,homeBusy=home.busy,phase=summaryJob?.phase;
     const r=route(),isDetail=r.name==='series',detailJob=isDetail&&r.ref===currentRef(r)?r.jobId:0;
+    const reloadPicks=!!r.reload;
     const s=await window.getNavigationState(home.revision??-1,notes.version??-1,watch.revision??-1,cardMetrics.revision??-1,
-      detailJob??0,nav.seriesResult?.jobId??0,searchSeen,isDetail?r.item.id:'',isDetail?r.ref:'',relatedSeen);
+      detailJob??0,nav.seriesResult?.jobId??0,searchSeen,isDetail?r.item.id:'',isDetail?r.ref:'',relatedSeen,
+      r.name==='picks',picks?.revision||0,reloadPicks,r.priority||'');
     if(s.closing){alive=false;return;}
+    if(reloadPicks)r.reload=false;
+    if(r.name==='picks' && s.picks)picks=s.picks;
     if(s.seriesUnchanged)s.series=nav.series;
     nav=s;
     if(s.related){
