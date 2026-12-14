@@ -10,7 +10,40 @@ import fsys.file;
 import hongguo.app.watchScope;
 import hongguo.app.watchStore;
 import hongguo.app.watchSession;
+import hongguo.discovery.relatedSeries;
 namespace hongguo.app.watchHost {
+    // The store is newest first, including replays. Collapse the cards only;
+    // episode marks and existing detail links stay scoped to the actual IDs.
+    var projectHistory=function(history){
+        var latest=[],titles={},watched={},groups={},membership={};
+        for(_,r in history){
+            var sid=r.seriesId;
+            if(watched[sid]){
+                ..table.push(watched[sid],r.episodeId);
+                continue;
+            }
+            watched[sid]=[r.episodeId];
+            titles[sid]=#r.seriesTitle ? r.seriesTitle : "未命名剧集";
+            ..table.push(latest,r);
+            var parsed=..hongguo.discovery.relatedSeries.parse(r.seriesTitle);
+            if(!parsed)continue;
+            var key=parsed.key,season=parsed.season:1;
+            var group=groups[key];
+            if(!group){group={first=sid;seasons={}};groups[key]=group;}
+            // Two different IDs claiming the same season can be unrelated
+            // namesakes. Keep their cards separate rather than guessing.
+            if(group.seasons[season])group.ambiguous=true;
+            group.seasons[season]=true;membership[sid]=group;
+        }
+        var rows=[];
+        for(_,r in latest){
+            var group=membership[r.seriesId];
+            if(group && !group.ambiguous && group.first!==r.seriesId)continue;
+            ..table.push(rows,{seriesId=r.seriesId;episodeId=r.episodeId;title=titles[r.seriesId];
+                number=r.episodeNumber;position=r.position;duration=r.duration;completed=r.completed});
+        }
+        return rows,titles,watched;
+    };
     var installationKey=function(root){
         if(!..io.createDir(root))return;
         var path=..io.joinpath(root,"watch-install.key");
@@ -181,16 +214,12 @@ namespace hongguo.app.watchHost {
             poll=function(since){
                 var current=sync();if(since===revision)return {revision=revision;unchanged=true};
                 var available=!!current && !!store;
-                var rows=[],titles={};
-                if(available)for(_,r in (store.getHistory())){
-                    var title=r.seriesTitle;if(!#title)title="未命名剧集";
-                    if(!titles[r.seriesId])titles[r.seriesId]=title;
-                    ..table.push(rows,{seriesId=r.seriesId;episodeId=r.episodeId;title=title;
-                        number=r.episodeNumber;position=r.position;duration=r.duration;completed=r.completed});
-                }
+                var rows=[],titles={},watched={};
+                if(available)rows,titles,watched=projectHistory(store.getHistory());
                 historyRef,historyTitles=available?current:null,titles;
                 return {revision=revision;ref=historyRef;ownerKind=current?ownerKind:null;available=available;problem=!!errorCode;
-                    recordingEnabled=recordingEnabled();settingsProblem=preferenceBlocked || preference===null;items=rows};
+                    recordingEnabled=recordingEnabled();settingsProblem=preferenceBlocked || preference===null;
+                    items=rows;watched=watched};
             };
             // The published local rows are a detail source, not a playback directory.
             // Recheck the scope even before the browser receives its next poll.

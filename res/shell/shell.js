@@ -42,7 +42,7 @@
     return row;
   }
   function renderResume(){const sig=[watch.revision,!!canCatalog()].join('/');if(sig===watchKey)return;watchKey=sig;
-    const seen=new Set(),rows=[];if(watch.ref)for(const r of watch.items||[]){if(seen.has(r.seriesId))continue;seen.add(r.seriesId);rows.push(r);if(rows.length===4)break;}
+    const rows=watch.ref?(watch.items||[]).slice(0,4):[];
     const host=$('#resume-items'),key=host.contains(document.activeElement)?document.activeElement.dataset.key:null;
     host.replaceChildren(...rows.map(r=>watchCard(r,false)));$('#resume').hidden=!rows.length;
     if(key)host.querySelector(`[data-key="${CSS.escape(key)}"]:enabled`)?.focus({preventScroll:true});
@@ -542,7 +542,32 @@
       if(!nav.ready||nav.halted){part.append(note(startupText()));if(nav.retryStartup)part.append(btn('重试初始化','link-btn',retryStartup));if(nav.initializing===false)official();return;}
       part.append(note(r.problem||(error&&explain(error))||'正在读取分集…'));if(r.problem||error)official();if(canCatalog() && (error==='NETWORK_ERROR'||error==='SOURCE_UNAVAILABLE'))part.append(btn('重试','link-btn',()=>{r.sent=false;r.jobId=r.notesId=r.problem=null;renderStage(true);driveDetail();}));return;}
     if(stopped)part.append(note(stopped));
-    const episodes=dir.episodes||[];if(!episodes.length){part.append(note('暂无可选剧集'));return;}const count=Math.ceil(episodes.length/50),page=Math.min(r.group||0,count-1);if(count>1){const seg=el('div','segment episode-range');for(let i=0;i<count;i++){const b=btn(`${episodes[i*50].number}–${episodes[Math.min(i*50+49,episodes.length-1)].number}`,'',()=>{r.group=i;renderStage(true);});b.setAttribute('aria-pressed',String(i===page));seg.append(b);}part.append(seg);}const grid=el('div','episodes');for(const ep of episodes.slice(page*50,page*50+50)){const b=btn(String(ep.number),'',()=>action('openEpisode',ep.id,r.jobId));b.dataset.episodeId=ep.id;b.setAttribute('aria-label',ep.playable?`播放第 ${ep.number} 集`:`第 ${ep.number} 集暂不可播放`);if(!ep.playable)b.title='本集暂不可播放';b.disabled=!canCatalog()||!ep.playable;if(nav.playback?.active&&nav.playback.clipId===ep.id)b.setAttribute('aria-current','true');grid.append(b);}part.append(grid);}
+    const episodes=dir.episodes||[];
+    if(!episodes.length){part.append(note('暂无可选剧集'));return;}
+    const count=Math.ceil(episodes.length/50),page=Math.min(r.group||0,count-1);
+    if(count>1){
+      const seg=el('div','segment episode-range');
+      for(let i=0;i<count;i++){
+        const b=btn(`${episodes[i*50].number}–${episodes[Math.min(i*50+49,episodes.length-1)].number}`,'',()=>{r.group=i;renderStage(true);});
+        b.setAttribute('aria-pressed',String(i===page));seg.append(b);
+      }
+      part.append(seg);
+    }
+    const grid=el('div','episodes'),watched=new Set(watch.watched?.[v.id]);
+    for(const ep of episodes.slice(page*50,page*50+50)){
+      const played=watched.has(ep.id);
+      const b=btn(String(ep.number),played?'watched':'',()=>action('openEpisode',ep.id,r.jobId));
+      b.dataset.episodeId=ep.id;
+      const label=ep.playable?`播放第 ${ep.number} 集`:`第 ${ep.number} 集暂不可播放`;
+      b.setAttribute('aria-label',played?`${label}，已播放`:label);
+      if(!ep.playable)b.title='本集暂不可播放';
+      else if(played)b.title='已播放，点击可再次播放';
+      b.disabled=!canCatalog()||!ep.playable;
+      if(nav.playback?.active&&nav.playback.clipId===ep.id)b.setAttribute('aria-current','true');
+      grid.append(b);
+    }
+    part.append(grid);
+  }
   // A poll can replace the heading or focused button while the user is reading this page.
   function stageFocusSelector(){
     const n=document.activeElement;if(!stage.contains(n))return null;
@@ -558,7 +583,7 @@
     if(r.name==='series'){
       const ref=currentRef(r);valid=r.ref===ref;d=detailData(r);art=detailArt(r,valid,d.reviewState?.data);
       sig+=JSON.stringify([r.ref,ref,r.jobId,r.notesId,r.problem,nav.seriesResult?.jobId,notes.version,
-        cardMetrics.revision,canCatalog(),nav.busy,nav.action,nav.playback?.clipId,r.group,art]);
+        cardMetrics.revision,canCatalog(),nav.busy,nav.action,nav.playback?.clipId,r.group,art,watch.watched?.[r.item.id]]);
     }
     if(!force && sig===uiKey)return;
     const keep=uiKey && stageFocusSelector(); // mount() clears uiKey and owns focus on an actual route change.
