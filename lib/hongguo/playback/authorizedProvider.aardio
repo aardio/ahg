@@ -263,7 +263,7 @@ namespace hongguo.playback.authorizedProvider {
         if(openSource !== null && type(openSource) != "function") return null,"INVALID_PROVIDER";
         var requestHeaders = options.requestHeaders;
 
-        var prepare = function(clipId,streamId){
+        var prepare = function(clipId,streamId,allowSdFallback){
             if(!validId(clipId) || (streamId !== null && !validId(streamId))) return null,"INVALID_ID";
 
             var fields,fieldsErr = profile.buildPlayback({clip_id=clipId;request_kind="playback"});
@@ -292,7 +292,7 @@ namespace hongguo.playback.authorizedProvider {
             var resolver = ..hongguo.playback.resolver.create(function(id){
                 return id === clipId ? model : null;
             });
-            var pick,pickErr = resolver.resolve(clipId,streamId);
+            var pick,pickErr = resolver.resolve(clipId,streamId,allowSdFallback);
             if(!pick) return null,safeError(pickErr);
 
             var source,sourceErr;

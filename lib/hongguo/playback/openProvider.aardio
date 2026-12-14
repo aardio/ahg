@@ -59,7 +59,9 @@ namespace hongguo.playback.openProvider {
             if(prepared || streamId!==null || code!=="UNSUPPORTED_CODEC" || !original)return prepared,code;
             replay,code=compatible.fetchEpisode(id,original);
             if(!replay)return null,code;
-            prepared,code=prepare(id);
+            // A mixed model may still have bytevc2 at 720p/1080p but HEVC
+            // at 540p. Prefer HD as usual, then the best compatible SD tier.
+            prepared,code=prepare(id,null,true/*allowSdFallback*/);
             replay,primary=null,null;
             return prepared,code;
         };

@@ -73,8 +73,7 @@
         };
     };
 
-    // Exact 1080p wins over every other tier. If no 1080p exists, choose the
-    // highest desktop tier (>=720p), then the safer codec and bitrate.
+    // Exact 1080p wins, then the highest eligible tier, codec and bitrate.
     var better = function(candidate,selected){
         if(!selected) return true;
 
@@ -91,7 +90,7 @@
     create = function(getModel){
         if(type(getModel) != "function") return null,"INVALID_PROVIDER";
         return {
-            resolve = function(clipId,streamId){
+            resolve = function(clipId,streamId,allowSdFallback){
                 if(!validId(clipId) || (streamId !== null && !validId(streamId))) return null,"INVALID_ID";
 
                 var m,err = getModel(clipId);
@@ -111,7 +110,9 @@
                 var selected;
                 var hasVideo = false;
                 var hasDesktopVideo = false;
-                var hasPlayableBelowDesktop = false;
+                // Only the final automatic compatibility pass may use SD.
+                // Keep the initial HD threshold so negotiation can still find 1080p.
+                var autoFloor = allowSdFallback === true ? 360 : 720;
 
                 for(i=1;count){
                     var s = m.streams[i];
@@ -133,10 +134,8 @@
                     if(isVideo){
                         hasVideo = true;
                         if(quality >= 720) hasDesktopVideo = true;
-                        if(candidate.codecRank > 0){
-                            if(quality >= 720 && streamId === null && better(candidate,selected)) selected = candidate;
-                            if(quality < 720) hasPlayableBelowDesktop = true;
-                        }
+                        if(streamId === null && quality >= autoFloor && candidate.codecRank > 0
+                            && better(candidate,selected)) selected = candidate;
                     }
                     if(streamId !== null && s.id === streamId) explicit = candidate;
                 }
@@ -151,7 +150,7 @@
 
                 if(selected) return project(clipId,m.title,selected);
                 if(hasDesktopVideo) return null,"UNSUPPORTED_CODEC";
-                if(hasPlayableBelowDesktop || hasVideo) return null,"NO_DESKTOP_QUALITY";
+                if(hasVideo) return null,"NO_DESKTOP_QUALITY";
                 return null,"UNSUPPORTED_STREAM";
             }
         };
