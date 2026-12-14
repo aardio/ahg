@@ -194,13 +194,19 @@ namespace hongguo.app.webSearch {
             else relatedRevision++;
         };
         var collect=function(target,items,season,q){
-            var c=target.collection,group=related.related(target.analysis,items),before=#c.rows;
-            // A noisy search can also fill other holes, but only a matching
-            // season number can nominate a card for a particular shortcut.
+            var c=target.collection,before=#c.rows;
+            // Keep website order across lookups. Validate before ranking so an
+            // unusable card cannot occupy a slot or displace a real match.
+            var evidence=..table.slice(c.rows);
+            for(i=1;..math.min(#items,50)){
+                var card=items[i];
+                if(catalog.validId(card[["id"]]) && !c.ids[card.id])..table.push(evidence,card);
+            }
+            var group=related.related(target.analysis,evidence,{sort=false});
             for(_,m in group.items){
                 var card=m.item,id=card[["id"]];
                 if(#c.rows>=50)break;
-                if(catalog.validId(id) && !c.ids[id]){c.ids[id]=true;..table.push(c.rows,card);}
+                if(!c.ids[id]){c.ids[id]=true;..table.push(c.rows,card);}
             }
             if(!season)c.baseAt=..time.tick();
             else {
@@ -283,10 +289,14 @@ namespace hongguo.app.webSearch {
         var prepare=function(target){
             if(!target)return;
             var c=target.collection;
-            if(c && view.listRef && c.manualRef!==view.listRef){
+            var revision=search[["revision"]];
+            if(c && view.listRef && (c.manualRef!==view.listRef || c.manualRevision!==revision)){
                 var want=target.want;
                 if(c.query===viewQuery || (want[["season"]] && want.query===viewQuery)){
-                    c.manualRef=view.listRef;collect(target,view.items,want[["query"]]===viewQuery ? want.season : null,viewQuery);
+                    // view.items is only the last page; rank from the start of the receipt.
+                    var rows=search && search.query===viewQuery ? search.items : view.items;
+                    c.manualRef=view.listRef;c.manualRevision=revision;
+                    collect(target,rows,want[["query"]]===viewQuery ? want.season : null,viewQuery);
                 }
             }
             var automatic=target===playback;

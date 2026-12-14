@@ -20,6 +20,7 @@ namespace hongguo.app.picks {
             var a=related.parse(v.title);
             if(!a || !catalog.query(a.query) || a.query==="." || a.query===".." || (a.season && a.season!=1) || seen[id] || seen[a.key])return;
             seen[id]=true;seen[a.key]=true;
+            // Validate older cached manifests, but never use their aliases for matching.
             if(v.alternateTitles!==null){
                 if(!..table.isArray(v.alternateTitles) || ..table.len(v.alternateTitles)>8)return;
                 for(j=1;..table.len(v.alternateTitles)){
@@ -37,9 +38,8 @@ namespace hongguo.app.picks {
         out.send({text=text});
     };
     var seed=function(v){
-        var a=related.parse(v.title),aliases={};
-        for(_,name in v.alternateTitles)aliases[name]=related.parse(name).season;
-        return {entry=v;analysis=a;aliases=aliases;first={id=v.seriesId;title=v.title};seasons={};page=0;tried={};probes=0};
+        return {entry=v;analysis=related.parse(v.title);first={id=v.seriesId;title=v.title};
+            candidates=[];seasons={};page=0;tried={};probes=0};
     };
     // A numbered first title defines the edition (e.g. 持械入宋： vs 持械入宋).
     // Never infer a link from the season number alone or mix in an unnumbered remake.
@@ -51,12 +51,22 @@ namespace hongguo.app.picks {
                 if(v.title===c.entry.title){c.first=v;c.found=true;}
                 continue;
             }
-            var m=related.parse(v.title),n=c.aliases[v.title];
-            if(!n && m && m.key===a.key && (!a.season || m.joiner===a.joiner))n=m.season;
-            if(!n || n<2)continue;
-            var old=c.seasons[n];
-            if(old===null){c.seasons[n]=v;added++;}
-            elseif(old && old.id!==v.id)c.seasons[n]=false;
+            var m=related.parse(v.title);
+            if(!m || !m.season || m.season<2)continue;
+            if(m.key===a.key && a.season && m.joiner!==a.joiner)continue;
+            ..table.push(c.candidates,v);
+        }
+        // Re-evaluate in website order: a later page can bridge a gap or supply
+        // an exact title that supersedes an earlier approximate match.
+        var group=related.related(a,c.candidates),previous=c.seasons;
+        c.seasons={};
+        for(_,m in group.items){
+            var n=m.season,old=c.seasons[n];
+            if(old===null){
+                c.seasons[n]=m.item;
+                if(previous[n]===null)added++;
+            }
+            elseif(old && old.id!==m.item.id)c.seasons[n]=false;
         }
         return added;
     };

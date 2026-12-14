@@ -1,7 +1,6 @@
 /*
-Related-series title rules are deliberately conservative and headless.
-This module only derives search keys and candidate season titles; it does not
-call the Red果 service or assume that a generated title exists on the platform.
+Match seasons from ordered public search results, without network access.
+Generated titles are search terms only; only observed cards can supply IDs.
 */
 namespace hongguo.discovery.relatedSeries {
     var maxTitleBytes=512;
@@ -300,8 +299,57 @@ namespace hongguo.discovery.relatedSeries {
         return "title:"++info.title++":"++tostring(index);
     };
 
-    // Match already fetched search cards by the normalized base title. The
-    // source card is kept intact under item; the derived record is separate.
+    // Compare words, not UTF-8 bytes or the shared “第…季” suffix. Allow one
+    // insertion, deletion or replacement per three characters of the longer name.
+    var letters=lambda(key) ..string.split((..string.replace(key,"[\s\p，。！？、：；·《》【】（）—…]+","")));
+    var similar=function(a,b){
+        var size=..math.max(#a,#b),limit=..math.floor(size/3);
+        if(size<3 || size>80 || ..math.abs(#a-#b)>limit)return false;
+        var d={[0]=0};
+        for(j=1;#b)d[j]=j;
+        for(i=1;#a){
+            var diagonal=d[0],best=i;d[0]=i;
+            for(j=1;#b){
+                var above=d[j];
+                if(a[i]!==b[j])diagonal++;
+                d[j]=..math.min(diagonal,above+1,d[j-1]+1);
+                best=..math.min(best,d[j]);diagonal=above;
+            }
+            if(best>limit)return false;
+        }
+        return d[#b]<=limit;
+    };
+
+    // Reserve every exact slot before considering the first few different names
+    // in website order. A renamed run must touch a known season, not jump a gap.
+    var selectNames=function(seed,matches){
+        var slots={[seed.season:1]=seed.key},checked={},rank=0,near=[],base;
+        for(_,m in matches){
+            var key=m.analysis.key,n=m.season:1;
+            if(key===seed.key){slots[n]=key;continue;}
+            if(checked[key]===null){
+                rank++;base=base:letters(seed.key);
+                checked[key]=rank<=5 && similar(base,letters(key));
+            }
+            if(checked[key])..table.push(near,m);
+        }
+        // A higher season may rank before the season connecting it to the seed.
+        var changed=true;
+        while(changed){
+            changed=false;
+            for(_,m in near){
+                var key=m.analysis.key,n=m.season:1;
+                if(slots[n])continue;
+                var left,right=slots[n-1],slots[n+1];
+                if(left===seed.key || right===seed.key || left===key || right===key){
+                    slots[n]=key;changed=true;
+                }
+            }
+        }
+        return slots;
+    };
+
+    // Preserve the original card and rank; sort only after selecting names.
     related=function(seed,rows,options){
         var seedInfo;
         if(type(seed)=="table"){
@@ -312,20 +360,22 @@ namespace hongguo.discovery.relatedSeries {
         if(type(rows)!="table" || !..table.isArrayLike(rows))return null,"INVALID_ITEMS";
         if(type(options)!="table")options={};
 
-        var items=[],seen={};
-        for(index,item in rows){
-            var title=itemTitle(item);
-            var info=parse(title);
-            if(!info || info.key!==seedInfo.key)continue;
+        var matches=[],seen={};
+        for(index=1;#rows){
+            var item=rows[index],info=parse(itemTitle(rows[index]));
+            if(!info)continue;
+            if(options.requireId && (type(item[["id"]])!=="string" || !#item.id))continue;
             var identity=itemIdentity(item,info,index);
             if(seen[identity])continue;
             seen[identity]=true;
             var sortSeason=info.season;
             if(sortSeason===null)sortSeason=0;
-            ..table.push(items,{id=identity;title=info.title;season=info.season;style=info.style;
+            ..table.push(matches,{id=identity;title=info.title;season=info.season;style=info.style;
                 isCurrent=info.title===seedInfo.title;analysis=info;item=item;
                 sourceIndex=index;sortSeason=sortSeason});
         }
+        var slots=selectNames(seedInfo,matches),items=[];
+        for(_,m in matches)if(slots[m.season:1]===m.analysis.key)..table.push(items,m);
         if(options.sort!==false)
             ..table.sort(items,lambda(next) owner.sortSeason<next.sortSeason
                 || (owner.sortSeason==next.sortSeason && owner.sourceIndex<next.sourceIndex));
@@ -344,7 +394,7 @@ namespace hongguo.discovery.relatedSeries {
         var sid=seed[["id"]];
         if(type(sid)!=="string" || !#sid)return null,"INVALID_SERIES_ID";
         if(!..table.isArrayLike(rows))return null,"INVALID_ITEMS";
-        var group,err=related(seed.title,..table.append([seed],rows));
+        var group,err=related(seed.title,..table.append([seed],rows),{requireId=true});
         if(!group)return null,err;
 
         var current,base;
@@ -425,7 +475,7 @@ hongguo.discovery.relatedSeries.searchQuery(title) = 返回相关剧集搜索词
 hongguo.discovery.relatedSeries.format(titleOrAnalysis,season) = 按原剧名格式生成指定季/部标题
 hongguo.discovery.relatedSeries.previous(titleOrAnalysis) = 生成上一季/部候选；未知季数返回 null,"SEASON_UNKNOWN"
 hongguo.discovery.relatedSeries.next(titleOrAnalysis) = 生成下一季/部候选；未知季数返回 null,"SEASON_UNKNOWN"
-hongguo.discovery.relatedSeries.related(seed,rows,options) = 按共同 baseTitle 收集搜索结果；保留原卡片并按季数排序
+hongguo.discovery.relatedSeries.related(seed,rows,options) = 同名优先，按搜索顺序用近似剧名补相邻缺季；保留原卡片并按季数排序
 hongguo.discovery.relatedSeries.resolve(seed,rows) = 从已查到的 {id;title} 卡片解析合集和确切相邻季 ID；不推测缺失剧目
 hongguo.discovery.relatedSeries.probe(seed,rows,includeGaps,eligible) = 从已观察到的命名方式选择待查剧名 `{query;season}`；单查下一季时若已经有答案则返回 `{nextId}`
 end intellisense*****/
