@@ -735,7 +735,8 @@ namespace hongguo.app.navigation {
             elseif(playFailure && playFailure.generation===p.generation){
                 var f=failureState();
                 key="failed:"++tostring(playFailure.jobId)++":"++playFailure.code++":"++tostring(f.suggestLogin)++":"++tostring(f.retryIn);kind="error";
-                if(restricted(playFailure.code))message="访问受限，已停止后续换集请求。";
+                if(playFailure.stage==="source" && playFailure.code==="EMPTY_RESPONSE")message="播放源返回空响应，仍可选集。";
+                elseif(restricted(playFailure.code))message="访问受限，已停止后续换集请求。";
                 elseif(playFailure.nextSeason)message="下一季未打开，已保留本集；可手动选集。";
                 elseif(p.active)message=playFailure.automatic ? "下一集未打开，已保留本集；可手动重试。" : "切集失败，原播放已保留；可手动重试。";
                 else message="视频未打开，请手动重试。";

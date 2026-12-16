@@ -4,12 +4,16 @@ namespace hongguo.app.playbackRetry {
     var delays=[1500,3500,7000];
     transient=function(code,stage){
         if(stage!=="source" && stage!=="media" && stage!=="directory")return false;
+        // An empty model response is not a confirmed transient network error.
+        // Keep manual retry available, but do not automatically repeat it.
+        if(stage==="source" && code==="EMPTY_RESPONSE")return false;
         return code==="NETWORK_ERROR" || code==="EMPTY_RESPONSE" || code==="SOURCE_UNAVAILABLE"
             || code==="PROVIDER_UNAVAILABLE" || code==="LINK_EXPIRED"
             || code==="WEB_SEARCH_PAGE_UNAVAILABLE";
     };
     allowed=function(code){
         if(..hongguo.app.policy.restricted(code))return false;
+
         return code==="NETWORK_ERROR" || code==="EMPTY_RESPONSE" || code==="SOURCE_UNAVAILABLE"
             || code==="PROVIDER_UNAVAILABLE" || code==="LINK_EXPIRED" || code==="HTTP_ERROR"
             || code==="PLAYER_LOAD_FAILED" || code==="SOURCE_COMMIT_FAILED" || code==="PLAYER_BUSY" || code==="PLAYER_DECODE_FAILED"

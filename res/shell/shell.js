@@ -62,9 +62,10 @@
     if(!nav.ready||nav.halted){stage.append(note(startupText()));if(nav.retryStartup)stage.append(btn('重试初始化','link-btn',retryStartup));}
     if(watch.problem)stage.append(note('最近的进度未能保存。'));
     const list=el('div','history-list');list.append(...items.map(r=>watchCard(r,true)));stage.append(list);}
-  const messages={PROFILE_NOT_READY:'尚未初始化播放。',BUSY:'请等当前操作完成后再试。',INITIALIZING:'正在准备，请稍候。',INVALID_QUERY:'请换一个简短的剧名。',INVALID_SERIES_ID:'列表已更新，请返回重新选剧。',SUPERSEDED:'本次操作已取消。',NETWORK_ERROR:'网络未连通，稍后可手动重试。',PAYMENT_REQUIRED:'这部剧需要付费。',AUTHENTICATION_REQUIRED:'此内容需要登录。',RATE_LIMITED:'访问太频繁，请稍后再试。'};
+  const messages={PROFILE_NOT_READY:'尚未初始化播放。',BUSY:'请等当前操作完成后再试。',INITIALIZING:'正在准备，请稍候。',INVALID_QUERY:'请换一个简短的剧名。',INVALID_SERIES_ID:'列表已更新，请返回重新选剧。',SUPERSEDED:'本次操作已取消。',NETWORK_ERROR:'网络未连通，稍后可手动重试。',PAYMENT_REQUIRED:'这部剧需要付费。',AUTHENTICATION_REQUIRED:'此内容需要登录。',RATE_LIMITED:'服务端返回了限流提示，已停止请求。'};
   messages.HISTORY_SETTING_NOT_SAVED='无法保存观看记录设置，本次操作未生效。';
   messages.HISTORY_NOT_SAVED='无法清空本机记录，已有记录未更改。';
+
   Object.assign(messages,{EMPTY_RESPONSE:'服务返回了空响应。',INVALID_RESPONSE:'返回的数据格式与客户端不兼容。',HTTP_ERROR:'服务器没有正常响应。',SERVICE_TEMPORARY:'服务器暂时不可用。',RESPONSE_TOO_LARGE:'本批数据超过加载上限。',NO_ROUTER_DATA:'未能从官网页面读取剧目。',INVALID_ROUTER_DATA:'未能解析官网返回的剧目。',SOURCE_UNAVAILABLE:'客户端未能取得数据。',INTERNAL_ERROR:'客户端处理数据时出错。',WEB_SEARCH_VIEW_FAILED:'无法打开官网搜索页。',WEB_SEARCH_PAGE_UNAVAILABLE:'官网搜索页未返回可识别的结果。',WEB_SEARCH_RESTRICTED:'官网暂时限制搜索，本次已停止。',WEB_SEARCH_REDIRECT:'官网搜索页发生跳转，本次已停止。'});
   Object.assign(messages,{INVALID_SOURCE:'播放源缺少有效地址、时效或大小等必要信息。',INVALID_SOURCE_HEADERS:'播放源附带了不受支持的请求头。',INVALID_MODEL:'播放数据与客户端支持的格式不兼容。',PLAYBACK_DENIED:'平台未允许本次播放。',PROVIDER_UNAVAILABLE:'未能取得可用的播放源。',LINK_EXPIRED:'播放链接已过期，请手动重新选集。',UNSUPPORTED_STREAM:'暂不支持该媒体格式。',UNSUPPORTED_CODEC:'暂不支持该编码。',UNSUPPORTED_ENCRYPTION:'暂不支持该加密格式。'});
   const explain=c=>{const code=typeof c==='string'&&/^[A-Z][A-Z0-9_]{1,47}$/.test(c)?c:'';return (messages[code]||'未能完成这次操作。')+(code?'（'+code+'）':'');};

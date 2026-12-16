@@ -23,7 +23,7 @@ namespace hongguo.app.policy {
     suggestLogin=function(code){
         return code==="AUTHENTICATION_REQUIRED" || code==="ANONYMOUS_LIMITED" || code==="PLAYBACK_DENIED"
             || code==="SOURCE_UNAVAILABLE" || code==="PROVIDER_UNAVAILABLE" || code==="INVALID_SOURCE"
-            || code==="INVALID_MODEL" || code==="INVALID_RESPONSE" || code==="EMPTY_RESPONSE"
+            || code==="INVALID_MODEL" || code==="INVALID_RESPONSE"
             || code==="CLIP_NOT_FOUND" || code==="STREAM_NOT_FOUND" || code==="CONTENT_UNAVAILABLE"
             || code==="SERVICE_REJECTED" || code==="LINK_EXPIRED";
     };

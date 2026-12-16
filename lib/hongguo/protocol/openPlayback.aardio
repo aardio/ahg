@@ -1,18 +1,20 @@
 /*
 SPDX-License-Identifier: Apache-2.0
 Narrow port of openhongguo protocol/playback_v5.go, sdk/media.go (2026-11-26).
-Existing guest only. ONE V5 request; no retry, legacy route or fresh identity.
+Existing guest only. One episode per JSON POST, no automatic route fallback.
+No fresh identity, account switch or web-source bypass.
 fetchEpisode returns a HOST-ONLY response, never a web/UI projection.
 */
  
 import hongguo.protocol.openCatalog;
 import hongguo.protocol.openSign.playback;
-import zlib;
+import JSON;
 namespace hongguo.protocol.openPlayback {
     var catalog=..hongguo.protocol.openCatalog;
     var validId=lambda(s) type(s)=="string" && ..string.match(s,"^[1-9][0-9]{3,24}$");
     var object=lambda(v) type(v)=="table"&&!..table.isArrayLike(v);
     var flag=lambda(v) v===true||v===1||v==="1"||v==="true";
+
     userAgent=function(device){
         var ok,err=..hongguo.protocol.openRegistration.validateDevice(device);
         if(!ok) return null,err;
@@ -34,15 +36,15 @@ namespace hongguo.protocol.openPlayback {
     };
     buildBody=function(episodeID){
         if(!validId(episodeID)) return null,"INVALID_EPISODE_ID";
-        // Sorted Go JSON map keys; the compressed stream need not match Go's
-        // DEFLATE implementation. It must be generated ONCE and signed as sent.
-        var plain=`{"biz_param":{"detail_page_version":0,"device_level":1,"disable_digg_stat":false,"disable_video_relate_book":false,"need_all_video_definition":true,"need_mp4_align":false,"use_os_player":false,"use_server_dns":false,"video_platform":1024},"dr_scene":"player","mixed_video_id_map":{"1004":[`++..JSON.stringify(episodeID)++"]}}";
-        var gzip=..zlib.gzCompress(plain,6,"gzip");
-        if(!gzip) return null,"COMPRESSION_FAILED";
-        var bytes=..raw.buffer(gzip);
-        ..raw.convert({INT mtime=0},bytes,4);
-        bytes[10]=255;
-        return ..raw.tostring(bytes);
+        // Keep episode IDs as strings; serialize once and transmit the same bytes.
+        return ..JSON.stringify({
+            biz_param={
+                detail_page_version=0;device_level=3;disable_digg_stat=false;
+                need_all_video_definition=true;need_mp4_align=false;
+                use_os_player=false;use_server_dns=false;video_platform=1024;
+            };
+            mixed_video_id_map={["1004"]=[episodeID]};
+        });
     };
     buildRequest=function(signer,profile,episodeID,nowMillis,entropy){
         var pairs,err=devicePairs(profile);
@@ -59,16 +61,16 @@ namespace hongguo.protocol.openPlayback {
         var h=signed.headers;
         h["User-Agent"]=userAgent(profile.device);
         h.Accept="application/json; charset=utf-8,application/x-protobuf";
-        h["x-xs-from-web"]="0";h["Content-Encoding"]="gzip";h["Accept-Encoding"]="identity";
+        h["x-xs-from-web"]="0";h["Accept-Encoding"]="identity";
         h["x-ss-dp"]="8662";h.lc="101";
         h["x-reading-request"]=tostring(nowMillis)++"-"++(..hongguo.protocol.openSign.bits.readLE(random,0)&0x7fffffff);
         h.Cookie="passport_csrf_token=; passport_csrf_token_default=; store-region="++(profile.store_region:"")
             ++"; store-region-src="++(profile.store_region_src:"")++"; install_id="++profile.install_id_str++"; ttreq="++profile.ttreq;
-        return {url="https://api5-normal-sinfonlinea.fqnovel.com/novel/player/multi_video_model/player/v1?"++signed.query;
+        return {url="https://api5-normal-sinfonlinea.fqnovel.com/novel/player/multi_video_model/v1/?"++signed.query;
             method="POST";headers=h;body=body};
     };
-    validateResponse=function(data,episodeID){
-        if(!validId(episodeID)||!object(data)||!object(data.data)) return null,"INVALID_RESPONSE";
+    validateResponse=function(data,episodeID,requireId=false){
+        if(!validId(episodeID)||!object(data)) return null,"INVALID_RESPONSE";
         // A denied response often has NO video_model. Inspect known envelope
         // levels before requiring the model, otherwise need_login becomes CLIP_NOT_FOUND.
         var checkRestriction=function(level){
@@ -78,16 +80,21 @@ namespace hongguo.protocol.openPlayback {
             if((tonumber(level[["pay_info"]][["pay_type"]]):0)!=0) return null,"PAYMENT_REQUIRED";
             if((tonumber(level[["age_gate_info"]][["age_gate"]]):0)!=0) return null,"ACCESS_RESTRICTED";
         };
+        var ok,code=checkRestriction(data);if(code)return null,code;
         var group=data.data;
-        if(group["1004"]!==null) group=group["1004"];
-        for(_,level in [data,data.data,group]){
-            var ok,code=checkRestriction(level);if(code)return null,code;
-        }
         if(!object(group)) return null,"INVALID_RESPONSE";
+        ok,code=checkRestriction(group);if(code)return null,code;
+        // Only the legacy single-model client may receive an unkeyed model.
+        if(requireId && group.video_model!==null) return null,"CLIP_NOT_FOUND";
+        if(group["1004"]!==null){
+            group=group["1004"];
+            if(!object(group)) return null,"INVALID_RESPONSE";
+            ok,code=checkRestriction(group);if(code)return null,code;
+        }
         var entry=group;
-        if(entry.video_model===null) entry=group[[episodeID]];
+        if(requireId || entry.video_model===null) entry=group[[episodeID]];
         if(!object(entry)) return null,"CLIP_NOT_FOUND";
-        var ok,code=checkRestriction(entry);if(code)return null,code;
+        ok,code=checkRestriction(entry);if(code)return null,code;
         if(type(entry.video_model)!="string"&&!object(entry.video_model)) return null,"INVALID_RESPONSE";
         return data;
     };
@@ -102,29 +109,26 @@ namespace hongguo.protocol.openPlayback {
         var requests=0;
         return {
             fetchEpisode=function(episodeID){
-                var req,e=buildRequest(signer,profile,episodeID,clock());
-                if(!req) return null,e,{networkRequests=0};
+                var req,err=buildRequest(signer,profile,episodeID,clock());
+                if(!req) return null,err,{networkRequests=0};
                 requests++;
-                var response;
-                response,e=transport(req);
-                if(!response) return null,e:"NETWORK_ERROR",{networkRequests=1};
+                var response,transportError=transport(req);
+                if(!response) return null,transportError:"NETWORK_ERROR",{networkRequests=1};
                 var info={networkRequests=1;httpStatus=response.status;responseBytes=#response.body;
                     contentLength=response.contentLength;contentType=response.contentType;
                     contentEncoding=response.contentEncoding;readComplete=response.readComplete};
-                var data,code;
-                data,e,code=catalog.decodeResponse(response.status,response.body);
+                var data,code=catalog.decodeResponse(response.status,response.body);
+                if(data) data,code=validateResponse(data,episodeID,true);
                 info.serviceCode=code;
-                if(!data) return null,e,info;
-                data,e=validateResponse(data,episodeID);
-                return data,e,info;
+                return data,code,info;
             };
             getStats=function(){return {requests=requests;automaticRetries=0;registrationRequests=0;legacyRequests=0};}
         };
     };
 }
 /**intellisense()
-hongguo.protocol.openPlayback.create(.(profile,options) = Native V5 playback client using existing guest. fetchEpisode(id) returns HOST-ONLY decoded envelope, error, public diagnostics. No retries or legacy fallback.\n
-hongguo.protocol.openPlayback.buildRequest(.(signer,profile,episodeID,nowMillis,entropy) = Host-only request. Query identity preserved; V5 version/UA explicit; one gzip body signed and sent.\n
-hongguo.protocol.openPlayback.buildBody(.(episodeID) = One gzip-compressed V5 JSON body, no network.\n
+hongguo.protocol.openPlayback.create(.(profile,options) = Existing guest; fetchEpisode(id) sends one JSON POST and returns a host-only envelope, error and diagnostics.\n
+hongguo.protocol.openPlayback.buildRequest(.(signer,profile,episodeID,nowMillis,entropy) = Host-only V5 POST for the requested episode.\n
+hongguo.protocol.openPlayback.buildBody(.(episodeID) = Uncompressed JSON for a single episode, no network.\n
 hongguo.protocol.openPlayback.userAgent(.(device) = V5 playback version with the registered device, never a replacement identity.\n
 end intellisense**/
