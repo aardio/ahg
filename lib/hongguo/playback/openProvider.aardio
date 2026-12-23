@@ -49,6 +49,10 @@ namespace hongguo.playback.openProvider {
             if(!compatible)return null,e;
         }
         if(type(compatible)!="table" || type(compatible.fetchEpisode)!="function")return null,"INVALID_PROVIDER";
+        // Ordered same-video codec negotiation variants. The first keeps the
+        // original codec_type=0 request; when its model still has no playable
+        // codec, try the advertised H.265/HEVC capability once.
+        var compatibilityCodecs=[0,1];
         var prepare=provider.prepare;
         // Compatibility is limited to native prepare; explicit rendition choice
         // and the legacy eager open() contract remain unchanged.
@@ -57,13 +61,17 @@ namespace hongguo.playback.openProvider {
             var prepared,code=prepare(id,streamId);
             var original=primary;primary=null;
             if(prepared || streamId!==null || code!=="UNSUPPORTED_CODEC" || !original)return prepared,code;
-            replay,code=compatible.fetchEpisode(id,original);
-            if(!replay)return null,code;
-            // A mixed model may still have bytevc2 at 720p/1080p but HEVC
-            // at 540p. Prefer HD as usual, then the best compatible SD tier.
-            prepared,code=prepare(id,null,true/*allowSdFallback*/);
-            replay,primary=null,null;
-            return prepared,code;
+            for(i=1;#compatibilityCodecs){
+                replay,code=compatible.fetchEpisode(id,original,compatibilityCodecs[i]);
+                if(!replay)return null,code;
+                primary=null;
+                // A mixed model may still have bytevc2 at 720p/1080p but HEVC
+                // at 540p. Prefer HD as usual, then the best compatible SD tier.
+                prepared,code=prepare(id,null,true/*allowSdFallback*/);
+                replay=null;
+                if(prepared || code!=="UNSUPPORTED_CODEC")return prepared,code;
+            }
+            return null,code;
         };
         return provider;
     };

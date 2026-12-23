@@ -37,8 +37,10 @@ namespace hongguo.protocol.openPlaybackCompatibility {
         for(_,item in video.video_list){code=restriction(item);if(code)return null,code;}
         return video;
     };
-    buildRequest=function(profile,id,raw){
+    buildRequest=function(profile,id,raw,codecType){
         var valid,e=catalog.validateGuest(profile);if(!valid)return null,e;
+        if(codecType===null)codecType=0;
+        if(type(codecType)!="number" || codecType<0 || codecType>63 || codecType!=..math.floor(codecType))return null,"INVALID_CODEC_TYPE";
         var video;video,e=originalModel(raw,id);if(!video)return null,e;
         var url=video[["fallback_api"]][["fallback_api"]];
         if(type(url)!="string" || !#url)return null,"UNSUPPORTED_CODEC";
@@ -57,7 +59,7 @@ namespace hongguo.protocol.openPlaybackCompatibility {
             if(key==="codec_type"){
                 codecCount++;
                 if(!..string.match(value,"^\d+$"))return null,"INVALID_RESPONSE";
-                ..table.push(kept,"codec_type=0");
+                ..table.push(kept,"codec_type="++tostring(codecType));
             }
             elseif(key==="force_fids")forcedCount++;
             else {
@@ -97,8 +99,8 @@ namespace hongguo.protocol.openPlaybackCompatibility {
         profile=..table.clone(profile);if(options===null)options={};
         var send=options.transport:catalog.sendRequest,requests=0;
         return {
-            fetchEpisode=function(id,primary){
-                var request,err=buildRequest(profile,id,primary);
+            fetchEpisode=function(id,primary,codecType){
+                var request,err=buildRequest(profile,id,primary,codecType);
                 if(!request)return null,err,{networkRequests=0};
                 requests++;
                 var response;response,err=send(request);
