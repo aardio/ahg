@@ -137,6 +137,21 @@ namespace hongguo.app.content {
                 var data;data,err=request("catalog","search",q,20,0);if(!data)return null,err;
                 return {source="app.search";items=c.projectSearch(data);hasMore=data.hasMore===true;paginationSupported=false};
             });};
+            // Official series group feed (show_type=547). Read-only; no directory/watch mutation.
+            getSeriesGroup=function(sid){return guarded(function(){
+                if(!c.validId(sid))return null,"INVALID_SERIES_ID";
+                var raw,err=request("app","getSeriesGroup",sid);if(!raw)return null,err;
+                if(!..table.isArray(raw[["items"]]))return null,"INVALID_RESPONSE";
+                var items=[];
+                for(_,v in raw.items){
+                    var card=m.card(v,"app.seriesGroup");if(!card)continue;
+                    var seasonIndex=..hongguo.discovery.model.count(v[["seasonIndex"]]);
+                    if(seasonIndex!==null && seasonIndex>=1)card.seasonIndex=seasonIndex;
+                    ..table.push(items,card);
+                    if(#items>=200)break;
+                }
+                return {source="app.seriesGroup";seedId=sid;found=raw.found===true;items=items};
+            });};
             // A card preview is not navigation. No directory, cursor, session or watch mutation.
             getCardSummary=function(sid){return guarded(function(){
                 if(!c.validId(sid))return null,"INVALID_SERIES_ID";
@@ -215,6 +230,7 @@ hongguo.app.content.create() = !hg_content.
 !hg_content.closeList(listId) = 释放列表；达到上限不会静默挤掉旧列表
 !hg_content.search(keyword) = 首20条，无自动翻页
 !hg_content.getSeries(seriesId,selection) = selection: catalog/web/engagement布尔项，默认三项；统计与短评分开
+!hg_content.getSeriesGroup(seriesId) = 官方“系列剧”合集投影；不切换目录、不改历史
 !hg_content.getCardSummary(seriesId) = 单剧官网整剧统计；不切换目录、不改分集评论游标，不含短评正文
 !hg_content.openComments(seriesId,episodeId,count) = 先成功读目录校验归属；不对任意VID盲取评论
 !hg_content.getState() = 固定错误码/限制状态/资源数，不含身份

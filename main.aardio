@@ -4,12 +4,13 @@ import win.ui.atom;
 import wsock.tcp.simpleHttpServer;
 import hongguo.app.accountHost;
 import hongguo.app.homeHost;
+import hongguo.app.seriesGroup;
 import hongguo.app.webSearch;
 import hongguo.app.picks;
 import hongguo.app.watchHost;
 import hongguo.app.navigation;
 
-var mainForm = win.form(text="红果桌面客户端 v2.8";right=1160;bottom=780;bgcolor=0x140F0D);
+var mainForm = win.form(text="红果桌面客户端 v2.9";right=1160;bottom=780;bgcolor=0x140F0D);
 
 if(!_AARDIO_AUTOS_INVOKED){
 	var atom,hwnd = mainForm.atom("ahg1F2B616D6E874453BD475B4159819D92");
@@ -52,8 +53,9 @@ var watch=hongguo.app.watchHost.create(account,watchOptions);navigationOptions.w
 var homeOptions = {};
 if(homeOptions.autoLoad===null)homeOptions.autoLoad=true;
 var home = hongguo.app.homeHost.create(mainForm,navigation,homeOptions);
-var search=hongguo.app.webSearch.create(navigation);
-var picks=hongguo.app.picks.create(navigation,$"/picks.json");
+var seriesGroups=hongguo.app.seriesGroup.create();
+var search=hongguo.app.webSearch.create(navigation,,,,seriesGroups);
+var picks=hongguo.app.picks.create(navigation,$"/picks.json",{groups=seriesGroups});
 navigationOptions.beginNextSeason=search.beginNextSeason;
 navigationOptions.onPlaybackSummary=home.queuePlaybackSummary;
 // Enrich only the selected, accepted directory; the episode grid never waits for website notes.

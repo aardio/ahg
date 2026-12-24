@@ -48,6 +48,7 @@
 .related-card{display:flex;align-items:center;gap:8px;width:100%;min-height:34px;padding:6px 10px;border:1px solid var(--edge);border-radius:5px;background:var(--surface);font-size:13px;color:var(--secondary);text-align:left}
 button.related-card:hover{background:#303035;color:var(--text)}.related-card[aria-current=true]{color:#ffa59c;background:var(--fruit-soft)}
 .related-kind{color:#ffa59c;flex:none;font-size:12px}.related-title{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.related-card.unreleased{opacity:.68}.related-card.unreleased .related-kind{color:var(--muted)}
 /* Homepage discovery is a trailing shelf link, not a new row or a card. */
 .rec-strip{--rec-cols:4;--rec-more-width:74px;display:flex;flex-wrap:wrap;gap:var(--gap)}
 .rec-strip #recommended{display:contents}

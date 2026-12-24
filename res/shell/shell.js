@@ -460,8 +460,10 @@
       list.hidden=!r.expanded.has(v.id);toggle.dataset.key=`pick-toggle:${v.id}`;
       toggle.setAttribute('aria-expanded',String(!list.hidden));toggle.setAttribute('aria-controls',list.id);
       for(const part of [{id:v.id,season:1},...entry.seasons]){
-        const item=picks.byId[part.id],b=choice(item,g,'related-card');
-        b.title=item.title;b.textContent=`第 ${part.season} 部`;list.append(b);
+        const item=picks.byId[part.id],unreleased=!!part.unreleased||item.episodeCount===0;
+        const b=choice(item,g,'related-card'+(unreleased?' unreleased':''));
+        b.title=item.title+(unreleased?'（未上线）':'');
+        b.textContent=`第 ${part.season} 部`+(unreleased?' · 待播':'');list.append(b);
       }
       foot.append(toggle);card.append(list);
     }
@@ -529,8 +531,9 @@
     const d=r.ref===currentRef(r)&&relatedRefs.includes(r.related?.listRef)?r.related:null;
     const ref=d?.listRef||'';
     const version=String(d?.version||0),pending=!!r.relatedPending;
+    const sourceText=pending?'正在补查缺失季…':(d?.source==='official'?'官方系列':'按剧名匹配');
     if(slot.dataset.ref===ref&&slot.dataset.version===version){
-      const status=slot.querySelector('.related-source');if(status)status.textContent=pending?'正在补查缺失季…':'按剧名匹配';
+      const status=slot.querySelector('.related-source');if(status)status.textContent=sourceText;
       return;
     }
     const keep=slot.contains(document.activeElement)?stageFocusSelector():null;
@@ -543,22 +546,22 @@
       r.relatedOpen=list.hidden;list.hidden=!r.relatedOpen;all.setAttribute('aria-expanded',String(r.relatedOpen));
     });
     all.dataset.key='related-all';all.setAttribute('aria-expanded',String(!!r.relatedOpen));all.setAttribute('aria-controls',list.id);
-    head.append(heading,el('span','related-source',pending?'正在补查缺失季…':'按剧名匹配'),all);
-    const link=(v,kind,label)=>{
-      const b=choice(v,g,'related-card');b.dataset.key=`related:${kind}:${v.id}`;b.title=v.title;
+    head.append(heading,el('span','related-source',sourceText),all);
+    const link=(v,kind,label,unreleased)=>{
+      const b=choice(v,g,'related-card'+(unreleased?' unreleased':''));b.dataset.key=`related:${kind}:${v.id}`;b.title=v.title+(unreleased?'（未上线）':'');
       if(label){b.append(el('span','related-kind',label));b.setAttribute('aria-label',`${label}：《${v.title}》`);}
       b.append(el('span','related-title',v.title));return b;
     };
     const shortcuts=el('div','related-grid');
     for(const [id,kind,label] of [[d.previousId,'previous','上一季'],[d.nextId,'next','下一季']]){
-      const v=d.items.find(row=>row.card.id===id)?.card;if(v)shortcuts.append(link(v,kind,label));
+      const v=d.items.find(row=>row.card.id===id)?.card;if(v)shortcuts.append(link(v,kind,label,false));
     }
-    for(const {card:v} of d.items){
-      const row=el('li');
+    for(const {card:v,unreleased:u} of d.items){
+      const row=el('li'),isUnreleased=!!u||v.episodeCount===0;
       if(v.id===r.item.id){
         const current=el('span','related-card');current.setAttribute('aria-current','true');current.title=v.title;
         current.append(el('span','related-kind','当前'),el('span','related-title',v.title));row.append(current);
-      }else row.append(link(v,'item'));
+      }else row.append(link(v,'item',isUnreleased?'未上线':'',isUnreleased));
       list.append(row);
     }
     slot.append(head);if(shortcuts.childElementCount)slot.append(shortcuts);slot.append(list);

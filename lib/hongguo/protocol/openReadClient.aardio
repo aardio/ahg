@@ -6,6 +6,7 @@ namespace hongguo.protocol.openReadClient {
     buildRequest=function(signer,profile,action,pairs,body,vid,now){
         var path;
         if(action=="discovery") path="/reading/bookapi/bookmall/cell/change/v";
+        elseif(action=="seriesGroup") path="/reading/bookapi/plan/v1/";
         elseif(action=="engagement") path="/novel/player/multi_video_detail/preload/v1";
         elseif(action=="comments"){
             if(type(vid)!="string" || !..string.match(vid,"^[1-9][0-9]{3,24}$")) return null,"INVALID_EPISODE_ID";

@@ -74,7 +74,7 @@ namespace hongguo.app.nativeWorker {
             // Recording failures are separate from a successful catalog read.
         };
         var network={search=true;series=true;play=true;contentHome=true;contentSearch=true;contentOpenList=true;
-            contentNextPage=true;contentGetSeries=true;contentCardSummary=true;contentOpenComments=true};
+            contentNextPage=true;contentGetSeries=true;contentCardSummary=true;contentSeriesGroup=true;contentOpenComments=true};
         var handlers={
             contentHome=function(j){if(!content)return null,"CONTENT_SERVICE_UNAVAILABLE";return content.getHome(j.options);};
             contentSearch=function(j){if(!content)return null,"CONTENT_SERVICE_UNAVAILABLE";return content.search(j.keyword);};
@@ -90,6 +90,7 @@ namespace hongguo.app.nativeWorker {
             };
             contentBindDirectory=function(j){if(!content)return null,"CONTENT_SERVICE_UNAVAILABLE";return content.bindDirectory(j.series);};
             contentCardSummary=function(j){if(!content)return null,"CONTENT_SERVICE_UNAVAILABLE";return content.getCardSummary(j.seriesId);};
+            contentSeriesGroup=function(j){if(!content)return null,"CONTENT_SERVICE_UNAVAILABLE";return content.getSeriesGroup(j.seriesId);};
             contentOpenComments=function(j){if(!content)return null,"CONTENT_SERVICE_UNAVAILABLE";return content.openComments(j.seriesId,j.episodeId,j.count);};
             contentState=function(){if(!content)return null,"CONTENT_SERVICE_UNAVAILABLE";return content.getState();};
             search=function(j){if(!catalog)return null,"CATALOG_SERVICE_UNAVAILABLE";return catalog.search(j.keyword,20,0);};

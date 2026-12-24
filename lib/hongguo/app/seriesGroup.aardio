@@ -1,0 +1,187 @@
+/*
+Official series-group feed (show_type=547) cache, async fetcher, and season resolver.
+Reuses the existing anonymous profile via openReadClient; never registers or modifies identity.
+*/
+import hongguo.app.catalogModel;
+import hongguo.discovery.model;
+import thread.channel;
+namespace hongguo.app.seriesGroup {
+    var catalog = ..hongguo.app.catalogModel;
+    var model = ..hongguo.discovery.model;
+    var maxEntries = 64;
+    var multiTtl = 1800000;
+    var emptyTtl = 300000;
+    var requestTimeout = 12000;
+
+    var defaultWorker = function(out, stop, seriesId, profilePath){
+        var ok, data = call(function(){
+            if(stop.len()) return {errorCode="SUPERSEDED"};
+            import hongguo.protocol.openCatalog;
+            import hongguo.discovery.app;
+            var profile, err = hongguo.protocol.openCatalog.loadProfile(profilePath);
+            if(!profile) return {errorCode=err : "PROFILE_NOT_READY"};
+            if(stop.len()) return {errorCode="SUPERSEDED"};
+            var client;
+            client, err = hongguo.discovery.app.create(profile);
+            if(!client) return {errorCode=err : "SOURCE_UNAVAILABLE"};
+            var group;
+            group, err = client.getSeriesGroup(seriesId);
+            if(stop.len()) return {errorCode="SUPERSEDED"};
+            if(!group) return {errorCode=err : "SOURCE_UNAVAILABLE"};
+            return group;
+        }, null);
+        if(!stop.len()){
+            out.send(ok ? data : {errorCode="SOURCE_UNAVAILABLE"});
+        }
+    };
+
+    // Resolve authoritative collection and adjacent season IDs solely from official seasonIndex.
+    // Seasons with episodeCount === 0 (unreleased) remain visible in collections, but are excluded
+    // from adjacent shortcuts and automatic playback advancement.
+    resolve = function(seedId, items, options){
+        if(!catalog.validId(seedId)) return null, "INVALID_SERIES_ID";
+        if(!..table.isArrayLike(items)) return null, "INVALID_ITEMS";
+        var forPlayback = options[["forPlayback"]] === true;
+        var rows = [], bySeason = {}, cardBySeason = {}, current, numbered = false, idx = 0;
+        for(_, v in items){
+            var id = v[["id"]];
+            if(!catalog.validId(id) || type(v[["title"]]) != "string" || !#v.title) continue;
+            idx++;
+            var season = model.count(v[["seasonIndex"]]);
+            if(season !== null && season < 1) season = null;
+            var row = {card = v; season = season; unreleased = v.episodeCount === 0; sourceIndex = idx};
+            ..table.push(rows, row);
+            if(id === seedId) current = row;
+            if(season !== null){
+                numbered = true;
+                if(bySeason[season] === null){
+                    bySeason[season] = id;
+                    cardBySeason[season] = v;
+                }
+                elseif(bySeason[season] !== id){
+                    bySeason[season] = false;
+                    cardBySeason[season] = null;
+                }
+            }
+        }
+        if(forPlayback){
+            if(!current || current.season === null) return {};
+            var targetSeason = current.season + 1;
+            var nextId = bySeason[targetSeason];
+            var nextCard = cardBySeason[targetSeason];
+            if(type(nextId) == "string" && nextCard && nextCard.episodeCount !== 0 && nextCard.disablePlay !== true){
+                return {nextId = nextId};
+            }
+            return {};
+        }
+        ..table.sort(rows, function(next){
+            var a, b = owner.season, next.season;
+            if(a !== null && b !== null){
+                if(a !== b) return a < b;
+                return owner.sourceIndex < next.sourceIndex;
+            }
+            if(a !== null) return true;
+            if(b !== null) return false;
+            return owner.sourceIndex < next.sourceIndex;
+        });
+        for(_, row in rows) row.sourceIndex = null;
+        if(!current || !numbered || #rows < 2) return {items = []};
+        var n = current.season, prevId, nextId;
+        if(n !== null){
+            var pId = bySeason[n - 1], pCard = cardBySeason[n - 1];
+            if(type(pId) == "string" && pCard && pCard.episodeCount !== 0) prevId = pId;
+            var nId = bySeason[n + 1], nCard = cardBySeason[n + 1];
+            if(type(nId) == "string" && nCard && nCard.episodeCount !== 0) nextId = nId;
+        }
+        return {items = rows; previousId = prevId; nextId = nextId; source = "official"};
+    };
+
+    create = function(options){
+        var cfg = options : {};
+        var clock = cfg.clock : ..time.tick;
+        var workerFn = cfg.worker : defaultWorker;
+        var profilePath = cfg.profilePath;
+        var entries = [], byMember = {};
+
+        var removeEntry = function(entry){
+            var pos = ..table.find(entries, entry);
+            if(pos) ..table.remove(entries, pos);
+            for(_, k in entry.keys){
+                if(byMember[k] === entry) byMember[k] = null;
+            }
+        };
+
+        var getCached = function(id){
+            if(!catalog.validId(id)) return null;
+            var entry = byMember[[id]];
+            if(!entry) return null;
+            if(clock() - entry.fetchedAt >= entry.ttl){
+                removeEntry(entry);
+                return null;
+            }
+            var pos = ..table.find(entries, entry);
+            if(pos && pos < #entries){
+                ..table.remove(entries, pos);
+                ..table.push(entries, entry);
+            }
+            return entry;
+        };
+
+        var put = function(seedId, data){
+            if(!catalog.validId(seedId) || type(data) != "table" || !..table.isArray(data[["items"]])) return null;
+            var items = [], keys = [seedId], seenKeys = {[seedId] = true};
+            for(_, v in data.items){
+                if(!catalog.validId(v[["id"]]) || type(v[["title"]]) != "string" || !#v.title) continue;
+                ..table.push(items, v);
+                if(!seenKeys[v.id]){
+                    seenKeys[v.id] = true;
+                    ..table.push(keys, v.id);
+                }
+            }
+            var existing = byMember[[seedId]];
+            if(existing) removeEntry(existing);
+            while(#entries >= maxEntries){
+                removeEntry(entries[1]);
+            }
+            var entry = {
+                source = "official";
+                seedId = seedId;
+                found = data.found === true;
+                items = items;
+                keys = keys;
+                fetchedAt = clock();
+                ttl = (#items >= 2) ? multiTtl : emptyTtl;
+            };
+            ..table.push(entries, entry);
+            for(_, k in keys) byMember[k] = entry;
+            return entry;
+        };
+
+        var open = function(id){
+            if(!catalog.validId(id)) return null;
+            var out = ..thread.channel(1), stop = ..thread.channel(1);
+            var h = ..thread.create(workerFn, out, stop, id, profilePath);
+            if(!h) return null;
+            return {out = out; stop = stop; handle = h; id = id; deadline = clock() + requestTimeout};
+        };
+
+        return {
+            now = clock;
+            getCached = getCached;
+            put = put;
+            open = open;
+            clear = function(){ entries = []; byMember = {}; };
+            size = function(){ return #entries; };
+        };
+    };
+}
+/*****intellisense()
+hongguo.app.seriesGroup.resolve(seedId,items,options) = 仅依据官方 seasonIndex 解析合集和相邻季；options.forPlayback=true 时跳过 0 集和 disablePlay 季
+hongguo.app.seriesGroup.create(options) = 创建会话级有界官方合集缓存与异步读取服务；options 可注入 worker/clock/profilePath
+hongguo.app.seriesGroup.create() = !hg_series_group.
+!hg_series_group.getCached(id) = 读取成员关联的已缓存官方合集，过期自动剔除
+!hg_series_group.put(seedId,data) = 写入官方合集并关联全部成员 ID
+!hg_series_group.open(id) = 异步读取指定剧集的官方合集
+!hg_series_group.clear() = 清空内存缓存
+!hg_series_group.size() = 当前缓存组数
+end intellisense*****/

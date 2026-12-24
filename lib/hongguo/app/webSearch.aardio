@@ -4,11 +4,14 @@ Only explicit searches read the page's own result JSON for richer card metadata.
 */
 
 import hongguo.app.catalogModel;
+import hongguo.app.policy;
+import hongguo.app.seriesGroup;
 import hongguo.discovery.relatedSeries;
 import JSON;
 import thread.channel;
 namespace hongguo.app.webSearch {
-    var catalog=..hongguo.app.catalogModel, related=..hongguo.discovery.relatedSeries;
+    var catalog=..hongguo.app.catalogModel, policy=..hongguo.app.policy;
+    var groups=..hongguo.app.seriesGroup, related=..hongguo.discovery.relatedSeries;
     var lookupCooldown=300000;
     var query=function(value){
         var q=catalog.query(value);
@@ -131,11 +134,13 @@ namespace hongguo.app.webSearch {
         if(!h)return;
         return {out=out;stop=stop;handle=h;page=page;query=q;deadline=..time.tick()+20000};
     };
-    create=function(nav,profileDir,searchWorker,searchPageWorker){
+    create=function(nav,profileDir,searchWorker,searchPageWorker,groupService){
         if(!profileDir)profileDir=..io.appData("aar-hongguo/site-search");
         if(searchWorker===null)searchWorker=worker;
+        if(groupService===false)groupService=null;
+        elseif(groupService===null && searchWorker===worker && searchPageWorker===null)groupService=groups.create();
 
-        var flight,viewQuery;
+        var flight,groupFlight,viewQuery;
         var serial=0,view={items=[]},closed=false,restricted=false;
         var detail,playback;
         // Explicit search is its own paged lane: one public website page per worker,
@@ -143,7 +148,7 @@ namespace hongguo.app.webSearch {
         var search=null,searchFlight=null;
         var searchRetryDelays={2000;4000;8000};
         var searchTransient={NETWORK_ERROR=true;EMPTY_RESPONSE=true;SERVICE_TEMPORARY=true;SOURCE_UNAVAILABLE=true};
-        var relatedRevision=1,collections={},order=[];
+        var relatedRevision=1,collections={},order=[],officialViews={},officialOrder=[];
         var pending=lambda(r) r && !r.done;
         var matches=function(r,job){
             var want=r[["want"]];
@@ -167,11 +172,17 @@ namespace hongguo.app.webSearch {
                 }
                 ..table.push(order,key);
             }
-            return {id=id;title=title;analysis=a;collection=c;done=!c;attempts=0;tried={}};
+            return {id=id;title=title;analysis=a;collection=c;done=!(c || groupService);attempts=0;tried={}};
         };
         var release=function(cancel=false){
             var job=flight;if(!job)return;
             flight=null;
+            if(cancel)job.stop.send(true);
+            ..raw.closeHandle(job.handle);
+        };
+        var releaseGroup=function(cancel=false){
+            var job=groupFlight;if(!job)return;
+            groupFlight=null;
             if(cancel)job.stop.send(true);
             ..raw.closeHandle(job.handle);
         };
@@ -323,18 +334,144 @@ namespace hongguo.app.webSearch {
             }
             finish(target,!task ? target.priorError : null,task[["nextId"]]:null);
         };
+        var groupActive=function(r,id){
+            return pending(r) && !r.official && !r.groupFallback && (id===null || r.id===id);
+        };
+        var cancelUnusedGroup=function(){
+            if(!groupFlight)return;
+            var id=groupFlight.id;
+            var dOk=groupActive(detail,id) && nav.containsVisible(detail.ref,detail.id);
+            if(!groupActive(playback,id) && !dOk)releaseGroup(true);
+        };
+        var publishOfficialDetail=function(target,entry){
+            var r=groups.resolve(target.id,entry.items);
+            if(!r || #r.items<2){
+                target.official=true;target.done=true;target.result=null;relatedRevision++;return true;
+            }
+            var key=entry.seedId,slot=officialViews[key];
+            if(slot && slot.fetchedAt!==entry.fetchedAt){
+                nav.dropRelated(slot.view.listRef);slot=null;officialViews[key]=null;
+                var pos=..table.find(officialOrder,key);if(pos)..table.remove(officialOrder,pos);
+            }
+            if(!slot){
+                while(#officialOrder>=16){
+                    var evictIdx;
+                    for(i=1;#officialOrder)if(officialOrder[i]!==detail[["officialKey"]]){evictIdx=i;break;}
+                    if(!evictIdx)break;
+                    var ek=officialOrder[evictIdx],ev=officialViews[ek];
+                    if(ev)nav.dropRelated(ev.view.listRef);
+                    ..table.remove(officialOrder,evictIdx);officialViews[ek]=null;
+                }
+                var rows=[];for(_,row in r.items)..table.push(rows,row.card);
+                var v=nav.publishShelf("web.related",rows);
+                if(!v){target.groupFallback=true;return false;}
+                slot={view=v;fetchedAt=entry.fetchedAt;byId={}};
+                for(_,card in v.items)slot.byId[card.id]=card;
+                officialViews[key]=slot;..table.push(officialOrder,key);
+            }
+            else {
+                var pos=..table.find(officialOrder,key);
+                if(pos && pos<#officialOrder){..table.remove(officialOrder,pos);..table.push(officialOrder,key);}
+            }
+            var projected=[];
+            for(_,row in r.items){
+                var card=slot.byId[row.card.id];if(!card)continue;
+                ..table.push(projected,{card=card;season=row.season;unreleased=row.unreleased});
+            }
+            var out={items=projected;previousId=slot.byId[r.previousId] ? r.previousId : null;
+                nextId=slot.byId[r.nextId] ? r.nextId : null;source="official";listRef=slot.view.listRef};
+            relatedRevision++;out.version=relatedRevision;
+            target.official=true;target.officialKey=key;target.result=out;target.done=true;
+            return true;
+        };
+        var prepareGroup=function(target){
+            if(!groupService || !pending(target) || target.official || target.groupFallback)return false;
+            var entry=groupService.getCached(target.id);
+            if(!entry){
+                if(restricted){finish(target,"WEB_SEARCH_RESTRICTED");return true;}
+                return true;
+            }
+            if(!entry.found){
+                target.groupFallback=true;
+                if(!target.collection)finish(target);
+                return false;
+            }
+            if(target===playback){
+                var r=groups.resolve(target.id,entry.items,{forPlayback=true});
+                target.official=true;
+                finish(target,null,r[["nextId"]]);
+                return true;
+            }
+            return publishOfficialDetail(target,entry);
+        };
+        var launchGroup=function(target){
+            if(!groupService || groupFlight || !groupActive(target) || restricted)return;
+            if(groupService.getCached(target.id))return;
+            groupFlight=groupService.open(target.id);
+            if(!groupFlight){
+                target.groupFallback=true;
+                if(!target.collection)finish(target,"SOURCE_UNAVAILABLE");
+            }
+        };
+        var settleGroup=function(){
+            if(!groupFlight)return;
+            var job=groupFlight,m=job.out.receive(0);
+            if(!m && groupService.now()<job.deadline)return;
+            releaseGroup(!m);
+            if(!m)m={errorCode="SOURCE_UNAVAILABLE"};
+            var p=groupActive(playback,job.id) && playback;
+            var d=groupActive(detail,job.id) && nav.containsVisible(detail.ref,detail.id) && detail;
+            var code=m.errorCode;
+            if(code){
+                if(policy.restricted(code)){
+                    if(code==="WEB_SEARCH_RESTRICTED")restricted=true;
+                    finish(p,code);finish(d,code);
+                }
+                else {
+                    if(p){p.groupFallback=true;if(!p.collection)finish(p,code);}
+                    if(d){d.groupFallback=true;if(!d.collection)finish(d,code);}
+                }
+                return;
+            }
+            var entry=groupService.put(job.id,m);
+            if(!entry){
+                if(p){p.groupFallback=true;if(!p.collection)finish(p,"INVALID_RESPONSE");}
+                if(d){d.groupFallback=true;if(!d.collection)finish(d,"INVALID_RESPONSE");}
+                return;
+            }
+            if(p)prepareGroup(p);
+            if(d)prepareGroup(d);
+        };
         var driveRelated=function(){
             if(detail && !nav.containsVisible(detail.ref,detail.id)){detail=null;relatedRevision++;}
-            prepare(playback);prepare(detail);cancelUnused();
-            settle();prepare(playback);prepare(detail);cancelUnused();
+            if(groupService){
+                settleGroup();
+                var pGroup=prepareGroup(playback),dGroup=prepareGroup(detail);
+                cancelUnusedGroup();
+                var gTarget=(pGroup && groupActive(playback)) ? playback : ((dGroup && groupActive(detail)) ? detail : null);
+                if(gTarget)launchGroup(gTarget);
+            }
+            var pSearch=pending(playback) && (!groupService || playback.groupFallback);
+            var dSearch=pending(detail) && (!groupService || detail.groupFallback);
+            if(pSearch)prepare(playback);
+            if(dSearch)prepare(detail);
+            cancelUnused();
+            settle();
+            pSearch=pending(playback) && (!groupService || playback.groupFallback);
+            dSearch=pending(detail) && (!groupService || detail.groupFallback);
+            if(pSearch)prepare(playback);
+            if(dSearch)prepare(detail);
+            cancelUnused();
             // A background playback lookup lets the current detail request
             // finish. At EOF an optional detail query must not delay playback.
             // A shared term keeps its worker; only defer a broad detail query.
-            if(pending(playback) && !playback.early && flight[["lookup"]] && !matches(playback,flight) && matches(detail,flight)){
+            if(pSearch && !playback.early && flight[["lookup"]] && !matches(playback,flight) && dSearch && matches(detail,flight)){
                 if(flight.season){detail.tried[flight.query]=true;detail.attempts++;detail.want=null;}
                 release(true);prepare(detail);
             }
-            var target=pending(playback) ? playback : (pending(detail) ? detail : null);
+            pSearch=pending(playback) && (!groupService || playback.groupFallback) && !!playback.want;
+            dSearch=pending(detail) && (!groupService || detail.groupFallback) && !!detail.want;
+            var target=pSearch ? playback : (dSearch ? detail : null);
             if(target && !flight && !launch(target.want.query,target))finish(target,"WEB_SEARCH_VIEW_FAILED");
         };
         var dropSearchFlight=function(cancel){
@@ -390,7 +527,7 @@ namespace hongguo.app.webSearch {
                 var q=query(keyword);if(!q)return {errorCode="INVALID_QUERY"};
                 settleSearch();dropSearchFlight(true);
                 // An explicit search outranks both kinds of optional lookup.
-                settle();finish(detail,"SUPERSEDED");finish(playback,"SUPERSEDED");release(true);
+                settle();finish(detail,"SUPERSEDED");finish(playback,"SUPERSEDED");release(true);releaseGroup(true);
                 serial++;
                 search={query=q;jobId=serial;page=0;totalPages=0;hasMore=true;revision=0;
                     tries=0;due=null;error=null;busy=false;items=[]};
@@ -426,7 +563,7 @@ namespace hongguo.app.webSearch {
                         if(playback!==target)return false;
                         if(!target.early)return true;
                         target.early=false;
-                        if(target.done && target.collection){
+                        if(target.done && !target.official && target.collection){
                             var code=target.result[["errorCode"]];
                             if(code && (code==="SUPERSEDED" || ..time.tick()-target.finishedAt<lookupCooldown))target.priorError=code;
                             target.done=false;target.result=null;target.tried={};target.attempts=0;
@@ -458,15 +595,17 @@ namespace hongguo.app.webSearch {
                 if(relatedSeen!==relatedRevision){
                     var refs=[];
                     for(_,k in order){var ref=collections[k][["view"]][["listRef"]];if(ref)..table.push(refs,ref);}
+                    for(_,k in officialOrder){var ref=officialViews[k][["view"]][["listRef"]];if(ref)..table.push(refs,ref);}
                     s.related={revision=relatedRevision;refs=refs;id=detail[["id"]];ref=detail[["ref"]];
                         view=detail[["result"]];pending=!!pending(detail)};
                 }
             };
             close=function(){
-                closed=true;release(true);dropSearchFlight(true);
+                closed=true;release(true);releaseGroup(true);dropSearchFlight(true);
                 nav.dropShelf("web.search");search=null;
                 for(_,entry in collections)if(entry.view)nav.dropRelated(entry.view.listRef);
-                detail,playback=null,null;collections={};order=[];
+                for(_,entry in officialViews)if(entry.view)nav.dropRelated(entry.view.listRef);
+                detail,playback=null,null;collections={};order=[];officialViews={};officialOrder=[];
             };
         };
     };

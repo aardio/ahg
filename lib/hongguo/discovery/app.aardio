@@ -1,6 +1,7 @@
 /* App rank/recommendation cards. Independent from the public website client. */
 import hongguo.protocol.openReadClient;
 import hongguo.discovery.model;
+import string.uuid;
 namespace hongguo.discovery.app {
     var m=..hongguo.discovery.model;
     var boundedText=function(v,max){
@@ -108,6 +109,56 @@ namespace hongguo.discovery.app {
             serverHasMore=serverHasMore;hasMore=!!hasMore;nextOffset=offset;next=next;
             filteredCount=filtered;selection={category=o.category;subRank=o.subRank;panel=o.panel}};
     };
+    buildSeriesGroupPairs=function(seriesId){
+        var sid=m.id(seriesId);
+        if(type(seriesId)!="string" || !sid)return null,"INVALID_SERIES_ID";
+        return [["book_id",sid],["from","single_col_same_ip_series"],["scene","10"],
+            ["session_uuid",tostring(..string.uuid())],["user_is_login","0"],["filter_ids",sid]];
+    };
+    parseSeriesGroup=function(root,seedId){
+        var sid=m.id(seedId);
+        if(type(seedId)!="string" || !sid)return null,"INVALID_SERIES_ID";
+        var cells=root[["data"]];
+        if(!..table.isArray(cells))return null,"INVALID_RESPONSE";
+        var groupCell;
+        for(_,cell in cells){
+            if(type(cell)=="table" && cell.show_type===547){groupCell=cell;break;}
+        }
+        if(!groupCell)return {source="app.seriesGroup";seedId=sid;found=false;items=[]};
+        var videos=groupCell[["video_data"]];
+        if(!..table.isArray(videos))return null,"INVALID_RESPONSE";
+        var items=[],seen={},idx=0;
+        for(_,node in videos){
+            var detail=type(node[["video_detail"]])=="table" ? node.video_detail : null;
+            var card=m.card(node,"app.seriesGroup") : (detail ? m.card(detail,"app.seriesGroup") : null);
+            if(!card || seen[card.id])continue;
+            seen[card.id]=true;idx++;
+            if(!#card.scoreText){
+                var rawScore=node[["score"]];if(rawScore===null && detail)rawScore=detail[["score"]];
+                var rating=tonumber(rawScore);
+                if(rating && rating>0 && rating<=10)card.scoreText=..string.format("%.1f分",rating);
+            }
+            var seasonIndex=m.count(node[["season_index"]]);
+            if(seasonIndex===null && detail)seasonIndex=m.count(detail[["season_index"]]);
+            if(seasonIndex!==null && seasonIndex<1)seasonIndex=null;
+            card.seasonIndex=seasonIndex;
+            card.sourceIndex=idx;
+            ..table.push(items,card);
+            if(#items>=200)break;
+        }
+        ..table.sort(items,function(next){
+            var a,b=owner.seasonIndex,next.seasonIndex;
+            if(a!==null && b!==null){
+                if(a!==b)return a<b;
+                return owner.sourceIndex<next.sourceIndex;
+            }
+            if(a!==null)return true;
+            if(b!==null)return false;
+            return owner.sourceIndex<next.sourceIndex;
+        });
+        for(_,card in items)card.sourceIndex=null;
+        return {source="app.seriesGroup";seedId=sid;found=#items>0;items=items};
+    };
     create=function(profile,options){
         var client,e=..hongguo.protocol.openReadClient.create(profile,options);if(!client)return null,e;
         var get=function(kind,options){
@@ -120,6 +171,13 @@ namespace hongguo.discovery.app {
         return {
             getRank=function(options){return get("rank",options);};
             getRecommendations=function(options){return get("recommend",options);};
+            getSeriesGroup=function(seriesId){
+                var pairs,err=buildSeriesGroupPairs(seriesId);
+                if(!pairs)return null,err,{networkRequests=0};
+                var root,diag;root,err,diag=client.request("seriesGroup",pairs);
+                if(!root)return null,err,diag;
+                var group;group,err=parseSeriesGroup(root,seriesId);return group,err,diag;
+            };
             getStats=function(){return client.getStats();}
         };
     };
@@ -129,7 +187,10 @@ hongguo.discovery.app.create(profile,options) = 复用已有匿名身份；optio
 hongguo.discovery.app.create() = !hg_app_discovery.
 !hg_app_discovery.getRank(options) = options: category/subRank/panel/offset/sessionId/filterIds；默认全部热播榜
 !hg_app_discovery.getRecommendations(options) = App 默认推荐频道；options 可用上一页 next（本机保管）
+!hg_app_discovery.getSeriesGroup(seriesId) = 按任意一季 ID 获取官方“系列剧”（show_type=547）合集，按 seasonIndex 升序
 !hg_app_discovery.getStats() = 请求数、重试数、注册数
 hongguo.discovery.app.parsePage(root,kind,options) = 离线白名单投影，kind=rank 或 recommend
+hongguo.discovery.app.parseSeriesGroup(root,seedId) = 离线投影官方“系列剧”（show_type=547）合集
+hongguo.discovery.app.buildSeriesGroupPairs(seriesId) = 构建系列剧合集参数，不联网
 hongguo.discovery.app.buildPairs(kind,options) = 构建列表参数，不联网
 end intellisense*****/
